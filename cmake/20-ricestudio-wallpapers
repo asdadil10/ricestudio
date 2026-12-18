@@ -1,0 +1,5 @@
+#!/bin/bash
+# Rice Studio wallpaper exclusions for the newly staged theme.
+set -eu
+[[ -n ${1:-} && -f "$HOME/.config/ricestudio/wallpapers/$1.json" ]] || exit 0
+exec python3 -I "$HOME/.local/share/ricestudio/workshop.py" --sync-wallpapers "$1"

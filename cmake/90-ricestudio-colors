@@ -1,0 +1,15 @@
+#!/bin/bash
+# Omarchy prefers a bundled extension descriptor over its generated VS Code
+# palette. Only retire our own placeholder in the disposable staged theme.
+set -eu
+current="$HOME/.local/state/omarchy/current"
+descriptor="$current/theme/vscode.json"
+marker='{"name":"Omarchy","riceStudioGenerated":true}'
+[[ -f $descriptor && $(<"$descriptor") == "$marker" ]] || exit 0
+exec 7>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
+flock -s 7
+[[ -f $current/theme.name && $(<"$current/theme.name") == "$1" ]] || exit 0
+[[ -f $descriptor && $(<"$descriptor") == "$marker" ]] || exit 0
+[[ -s $current/theme/vscode-theme.json ]] || exit 0
+rm -- "$descriptor"
+omarchy-theme-set-vscode 7>&- || { echo "Theme retint failed: VS Code" >&2; exit 1; }

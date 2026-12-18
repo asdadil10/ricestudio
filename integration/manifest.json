@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"adil.ricestudio","name":"Concourse","version":"1.3.0","author":"adil","description":"Customizable five-workspace strip","kinds":["bar-widget"],"entryPoints":{"barWidget":"BarWidget.qml"},"barWidget":{"displayName":"Concourse","description":"Select a workspace","category":"Workflow","allowMultiple":false,"defaultSection":"center"}}

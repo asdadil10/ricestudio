@@ -1,0 +1,7 @@
+/build/
+__pycache__/
+*.py[cod]
+/AGENTS.md
+/Rice-Studio-Cycle-*.md
+.env
+.env.*

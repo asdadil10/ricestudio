@@ -1,0 +1,43 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file alias="Strip.qml">../integration/Strip.qml</file>
+        <file>qmldir</file>
+        <file>StudioStyle.qml</file>
+        <file>StudioDialog.qml</file>
+        <file>StudioComboBox.qml</file>
+        <file>StudioIcons.ttf</file>
+        <file>SchemeSwitch.qml</file>
+        <file>ResetButton.qml</file>
+        <file>PinIndicator.qml</file>
+        <file>Chip.qml</file>
+        <file>Catalog.js</file>
+        <file>BarLayout.js</file>
+        <file>BarSpecimen.qml</file>
+        <file>WidgetSample.qml</file>
+        <file>ReorderView.qml</file>
+        <file>ReorderHandle.qml</file>
+        <file>EffectsSpecimen.qml</file>
+        <file>WindowSpecimen.qml</file>
+        <file>PaletteSwatches.qml</file>
+        <file>Variations.js</file>
+        <file>Palette.js</file>
+        <file>DeleteButton.qml</file>
+        <file>DeleteDialog.qml</file>
+        <file>FontSpecimen.qml</file>
+        <file>ArtworkCanvas.qml</file>
+        <file>CreationDialog.qml</file>
+        <file>Workshop.qml</file>
+        <file>WorkshopBrief.qml</file>
+        <file>ContextSection.qml</file>
+        <file>WorkshopPreview.qml</file>
+        <file>ComparisonPlayback.qml</file>
+        <file>WorkshopVideo.qml</file>
+        <file>WorkshopCard.qml</file>
+        <file>workshop.py</file>
+        <file>theme_worker.py</file>
+        <file alias="ricestudio.svg">../share/ricestudio.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+    </qresource>
+</RCC>

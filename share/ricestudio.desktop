@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rice Studio
+Comment=Preview and customize individual desktop components
+Exec=ricestudio
+Icon=ricestudio
+Terminal=false
+Categories=Utility;
+StartupWMClass=ricestudio
