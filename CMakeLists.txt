@@ -28,6 +28,8 @@ target_link_libraries(ricestudio PRIVATE ricestudio_core)
 enable_testing()
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 add_test(NAME desktop_setup COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_setup.py")
+add_test(NAME theme_recovery COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/theme_recovery.py")
+add_test(NAME personal_install COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/personal_install.py" "${CMAKE_BINARY_DIR}")
 add_executable(ricestudio_tests tests/ricestudio_tests.cpp src/resources.qrc)
 target_link_libraries(ricestudio_tests PRIVATE ricestudio_core Qt6::Test)
 add_test(NAME ricestudio_tests COMMAND ricestudio_tests)
@@ -41,10 +43,9 @@ install(FILES share/ricestudio.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/appl
 install(FILES share/ricestudio.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE share/Font-Awesome-LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/ricestudio)
 
-# Only update the existing companion widget for a personal install.
+# Integration is opt-in, including hooks and widget upgrades.
 install(DIRECTORY integration/ DESTINATION ${CMAKE_INSTALL_DATADIR}/ricestudio/widget)
 install(FILES src/theme_worker.py src/setup_desktop.py src/workshop.py cmake/20-ricestudio-wallpapers cmake/90-ricestudio-colors DESTINATION ${CMAKE_INSTALL_DATADIR}/ricestudio)
-install(SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/UpdateWidget.cmake")
 
 # Keep the agent instructions accessible as ordinary files in both layouts.
 add_custom_target(workshop_skills ALL

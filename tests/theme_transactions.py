@@ -79,7 +79,8 @@ with tempfile.TemporaryDirectory() as home:
             journal = state / 'preview.json'
             record = worker['read'](saved)
             worker['store'](journal, dict(slug=slug, pending=True,
-                                        before=record['before'], changes_record=True,
+                                        before=record['before'], intended=record['written'],
+                                        record_after=record, changes_record=True,
                                         record_before={}, palette=base64.b64encode(path.read_bytes()).decode()))
             change('recover')
             assert not saved.exists() and not user.exists() and not journal.exists()

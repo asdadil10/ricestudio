@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -8,11 +9,13 @@
 #include <QLocalSocket>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlProperty>
 #include <QFontInfo>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -205,6 +208,484 @@ private slots:
 
     }
 
+    void interruptedPreview_data() {
+        QTest::addColumn<int>("gap");
+        for (int n : {7, 18, 12, 25})
+            QTest::newRow(qPrintable(QString::number(n))) << n;
+    }
+
+    void interruptedPreview() {
+        QFETCH(int, gap);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("hypr"));
+        const auto path = dir.filePath("hypr/rice-studio.lua");
+        const QByteArray original = "-- original 7\n";
+        QVERIFY(write(path, original));
+        {
+            Backend writer(dir.path());
+            QVERIFY(writer.write("saved", {{"outer", 7}}).isEmpty());
+            for (int n : {18, 12})
+                QVERIFY(writer.preview({{"outer", n}}, {}, {{"outer", n}}).isEmpty());
+        }
+        QFile lua(path);
+        QVERIFY(lua.open(QIODevice::ReadOnly));
+        auto bytes = lua.readAll();
+        lua.close();
+        QVERIFY(bytes.contains("gaps_out=12"));
+        bytes.replace("gaps_out=12", "gaps_out=" + QByteArray::number(gap));
+        QVERIFY(write(path, gap == 7 ? original : bytes));
+        Backend restarted(dir.path());
+        QCOMPARE(restarted.read("saved").value("outer").toInt(), 7);
+        QCOMPARE(restarted.recoveredDraft().value("outer").toInt(), 12);
+        QCOMPARE(restarted.previewConflicts().contains(path), gap == 25);
+        QVERIFY(lua.open(QIODevice::ReadOnly));
+        QCOMPARE(lua.readAll(), gap == 25 ? bytes : original);
+        QCOMPARE(QFile::exists(dir.filePath("ricestudio/live.json")), gap == 25);
+    }
+
+    void processRestart() {
+        if (qEnvironmentVariableIsSet("RICE_TEST_INTERRUPTION") &&
+            QDir::homePath().startsWith(QDir::tempPath() + "/") &&
+            qgetenv("PATH") == qgetenv("HOME")) {
+            Backend writer;
+            QVERIFY(writer.write("saved", {{"outer", 7}}).isEmpty());
+            QVERIFY(writer.preview({{"outer", 12}}, {}, {{"outer", 12}}).isEmpty());
+            QTRY_COMPARE(writer.property("desktopStatus").toMap().value("Hyprland").toString(),
+                         "Written · reload failed");
+            if (qgetenv("RICE_TEST_INTERRUPTION") == "apply") {
+                QVERIFY(writer.write("saved", {{"outer", 12}}).isEmpty());
+                writer.finishPreview();
+            }
+            std::_Exit(42);
+        }
+        for (const auto mode : {"preview", "apply"}) {
+            QTemporaryDir home;
+            QVERIFY(home.isValid());
+            QVERIFY(QDir(home.path()).mkpath(".config/hypr"));
+            const auto fake = home.filePath("hyprctl");
+            QVERIFY(write(fake, "#!/bin/sh\nexit 1\n"));
+            QVERIFY(QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+            QProcess child;
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", home.path());
+            env.insert("PATH", home.path());
+            env.insert("RICE_TEST_INTERRUPTION", mode);
+            child.setProcessEnvironment(env);
+            child.start(QCoreApplication::applicationFilePath(), {"processRestart"});
+            QVERIFY(child.waitForFinished());
+            QCOMPARE(child.exitCode(), 42);
+            const auto oldHome = qgetenv("HOME"), oldPath = qgetenv("PATH");
+            const auto reset = qScopeGuard([&] {
+                qputenv("HOME", oldHome);
+                qputenv("PATH", oldPath);
+            });
+            qputenv("HOME", home.path().toUtf8());
+            qputenv("PATH", home.path().toUtf8());
+            QVERIFY(write(fake, "#!/bin/sh\nexit 0\n"));
+            Backend restarted;
+            const bool committed = QByteArray(mode) == "apply";
+            QCOMPARE(restarted.read("saved").value("outer").toInt(), committed ? 12 : 7);
+            QCOMPARE(restarted.recoveredDraft().isEmpty(), committed);
+            QCOMPARE(QFile::exists(home.filePath(".config/hypr/rice-studio.lua")), committed);
+            if (committed)
+                restarted.retryReload();
+            QTRY_COMPARE(restarted.property("desktopStatus").toMap().value("Hyprland").toString(),
+                         "Reload accepted");
+            QVERIFY(!QFile::exists(home.filePath(".config/ricestudio/reload-pending")));
+        }
+    }
+
+    void geometryOwnership() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("hypr"));
+        Backend backend(dir.path());
+        const auto lua = [&] {
+            QFile file(dir.filePath("hypr/rice-studio.lua"));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        QVariantMap values{{"inner", 5}, {"outer", 19}, {"border", 3}, {"corners", 10},
+                           {"_ownedGeometry", QStringList{"corners"}}};
+        QVERIFY(backend.preview(values, {}, values).isEmpty());
+        QVERIFY(lua().contains("rounding=10"));
+        QVERIFY(!lua().contains("general="));
+        values["outer"] = 7;
+        values["_ownedGeometry"] = QStringList{"corners", "outer"};
+        QVERIFY(backend.preview(values, {}, values).isEmpty());
+        QVERIFY(lua().contains("gaps_out=7"));
+        QVERIFY(!lua().contains("border_size"));
+        QVERIFY(!lua().contains("gaps_in"));
+    }
+
+    void inheritedGeometry() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto home = qgetenv("HOME"), path = qgetenv("PATH");
+        const auto signature = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        const auto reset = qScopeGuard([&] {
+            qputenv("HOME", home);
+            qputenv("PATH", path);
+            if (signature.isNull())
+                qunsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+            else
+                qputenv("HYPRLAND_INSTANCE_SIGNATURE", signature);
+        });
+        const auto fake = dir.filePath("hyprctl");
+        QVERIFY(write(fake, R"sh(#!/bin/sh
+case "$3" in
+ general:gaps_in) echo '{"css":"5 5 5 5"}' ;;
+ general:gaps_out) echo '{"css":"19, 19, 19, 19"}' ;;
+ general:border_size) echo '{"int":3}' ;;
+ decoration:rounding_power) echo '{"float":3.5}' ;;
+ decoration:rounding) echo '{"int":9}' ;;
+esac
+)sh"));
+        QVERIFY(QFile::setPermissions(fake, QFile::ReadOwner | QFile::ExeOwner));
+        qputenv("HOME", dir.path().toUtf8());
+        qputenv("PATH", dir.path().toUtf8());
+        qputenv("HYPRLAND_INSTANCE_SIGNATURE", "isolated");
+        QVERIFY(QDir(dir.path()).mkpath(".config/hypr"));
+        Backend backend;
+        Theme theme(dir.filePath("current"));
+        Translator translator(dir.filePath("language"));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = engine.rootObjects().first();
+        const auto value = [&](const char *key) {
+            return window->property("cfg").value<QJSValue>().property(key).toInt();
+        };
+        QTRY_COMPARE(value("outer"), 19);
+        QCOMPARE(window->property("cfg").value<QJSValue>().property("roundingPower").toNumber(), 3.5);
+        QCOMPARE(value("inner"), 5);
+        QCOMPARE(value("border"), 3);
+        QCOMPARE(value("corners"), 9);
+        QVERIFY(!window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "edit", Q_ARG(QVariant, QVariant(QVariantMap{{"corners", 10}}))));
+        emit backend.geometryRead({{"inner", 6}, {"outer", 21}, {"border", 3}, {"corners", 9}});
+        QCOMPARE(value("outer"), 21);
+        QCOMPARE(value("corners"), 10);
+        QVERIFY(QMetaObject::invokeMethod(window, "save", Q_ARG(QVariant, QVariant(false))));
+        QCOMPARE(backend.geometryOwnership(), QStringList{"corners"});
+        QTRY_VERIFY(!window->property("reloading").toBool());
+        QTRY_COMPARE(value("outer"), 19);
+        QCOMPARE(value("corners"), 10);
+        QVERIFY(window->property("geometryStatus").toString().contains("corners"));
+        QFile file(dir.filePath(".config/hypr/rice-studio.lua"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto lua = file.readAll();
+        QVERIFY(lua.contains("rounding=10"));
+        QVERIFY(!lua.contains("general="));
+        file.close();
+        window->setProperty("page", 2);
+        QVariant flush;
+        QVERIFY(QMetaObject::invokeMethod(window, "styleValues", Q_RETURN_ARG(QVariant, flush),
+                                          Q_ARG(QVariant, QVariant(1))));
+        QVERIFY(QMetaObject::invokeMethod(window, "edit", Q_ARG(QVariant, flush)));
+        QCOMPARE(value("border"), 3);
+        QCOMPARE(value("outer"), 0);
+        QVERIFY(QMetaObject::invokeMethod(window, "edit", Q_ARG(QVariant, QVariant(QVariantMap{{"outer", 7}}))));
+        QVERIFY(QMetaObject::invokeMethod(window, "save", Q_ARG(QVariant, QVariant(false))));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto updated = file.readAll();
+        QVERIFY(updated.contains("gaps_out=7"));
+        QVERIFY(!updated.contains("border_size"));
+        QTRY_VERIFY(!window->property("reloading").toBool());
+        QTRY_VERIFY(window->property("geometryStatus").toString().contains("outer"));
+        QCOMPARE(value("outer"), 7);
+        Backend reopened;
+        QVERIFY(reopened.geometryOwnership().contains("outer"));
+        QVERIFY(!reopened.geometryOwnership().contains("border"));
+        auto *view = qobject_cast<QQuickWindow *>(window);
+        QVERIFY(view);
+        QTRY_VERIFY(item(view->contentItem(), "ownership-outer"));
+        auto *mode = item(view->contentItem(), "ownership-outer");
+        const auto click = [view](QQuickItem *button) {
+            QTest::mouseClick(view, Qt::LeftButton, Qt::NoModifier,
+                              button->mapToScene(button->boundingRect().center()).toPoint());
+        };
+        QCOMPARE(mode->property("text").toString(), "Custom");
+        auto *pin = item(view->contentItem(), "pin-outer");
+        QVERIFY(pin);
+        pin->forceActiveFocus(Qt::TabFocusReason);
+        const auto border = [mode] {
+            return QQmlProperty::read(mode, "background.border.width").toInt();
+        };
+        const int selectedWidth = border();
+        QTest::keyClick(view, Qt::Key_Tab);
+        QTRY_VERIFY(mode->property("visualFocus").toBool());
+        QVERIFY(border() > selectedWidth);
+        QTest::keyClick(view, Qt::Key_Space);
+        QTRY_VERIFY(!mode->isEnabled());
+        QTest::keyClick(view, Qt::Key_Z, Qt::ControlModifier);
+        QTRY_VERIFY(mode->isEnabled());
+        QCOMPARE(mode->property("text").toString(), "Custom");
+        click(mode);
+        QCOMPARE(mode->property("text").toString(), "System");
+        QVERIFY(window->property("dirty").toBool());
+        QVERIFY(backend.geometryOwnership().contains("outer"));
+        auto *tabReset = item(view->contentItem(), "reset-tab");
+        QVERIFY(tabReset);
+        click(tabReset);
+        QCOMPARE(value("outer"), 7);
+        QCOMPARE(mode->property("text").toString(), "Custom");
+        QVERIFY(!window->property("dirty").toBool());
+        auto *toggle = item(view->contentItem(), "live-desktop");
+        auto *discard = item(view->contentItem(), "discard-all");
+        QVERIFY(toggle && discard);
+        click(toggle);
+        QSignalSpy observed(&backend, &Backend::geometryRead);
+        click(mode);
+        QTRY_VERIFY(!observed.isEmpty());
+        QTRY_COMPARE(value("outer"), 19);
+        QVERIFY(window->property("dirty").toBool());
+        observed.clear();
+        click(discard);
+        QTRY_VERIFY(!observed.isEmpty());
+        QCOMPARE(value("outer"), 7);
+        QCOMPARE(mode->property("text").toString(), "Custom");
+        QVERIFY(!window->property("dirty").toBool());
+        observed.clear();
+        click(mode);
+        QVERIFY(QMetaObject::invokeMethod(window, "save", Q_ARG(QVariant, QVariant(false))));
+        QTRY_VERIFY(!observed.isEmpty());
+        QTRY_COMPARE(value("outer"), 19);
+        QVERIFY(!window->property("dirty").toBool());
+        QVERIFY(!backend.geometryOwnership().contains("outer"));
+        file.close();
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto released = file.readAll();
+        QVERIFY(!released.contains("gaps_out"));
+        QVERIFY(released.contains("rounding=0"));
+        QVERIFY(released.contains("gaps_in=0"));
+        file.close();
+        QVERIFY(QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QVERIFY(write(fake, R"sh(#!/bin/sh
+case "$3" in
+ general:gaps_in) echo '{"css":"2 4"}' ;;
+ general:gaps_out) echo '{"css":"10, 5, 15, 8"}' ;;
+ decoration:rounding_power) echo '{"float":3.5}' ;;
+esac
+)sh"));
+        observed.clear();
+        backend.refreshGeometry();
+        QTRY_VERIFY(!observed.isEmpty());
+        const auto batch = observed.last().first().toMap();
+        QCOMPARE(batch.value("outer").toString(), "10 5 15 8");
+        QCOMPARE(batch.value("inner").toString(), "2 4 2 4");
+        QVERIFY(!batch.contains("corners"));
+        QVERIFY(!window->property("dirty").toBool());
+        auto *expand = item(view->contentItem(), "sides-outer");
+        QVERIFY(expand);
+        click(expand);
+        QTRY_VERIFY(item(view->contentItem(), "outer-1")->isVisible());
+        auto *right = item(view->contentItem(), "outer-1");
+        right->forceActiveFocus();
+        QTest::keyClick(view, Qt::Key_Right);
+        const auto outer = [&] { return window->property("cfg").value<QJSValue>().property("outer").toString(); };
+        QTRY_COMPARE(outer(), "10 6 15 8");
+        QTest::keyClick(view, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(outer(), "10 5 15 8");
+        QVERIFY(!window->property("dirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(window, "edit", Q_ARG(QVariant,
+            QVariant(QVariantMap{{"outer","10 6 15 8"},{"roundingPower",4.5}}))));
+        QVERIFY(QMetaObject::invokeMethod(window, "save", Q_ARG(QVariant, QVariant(false))));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto asymmetric = file.readAll();
+        QVERIFY(asymmetric.contains("gaps_out={top=10,right=6,bottom=15,left=8}"));
+        QVERIFY(asymmetric.contains("rounding_power=4.5"));
+        QCOMPARE(backend.read("saved").value("outer").toString(), "10 6 15 8");
+        QVERIFY(backend.geometryOwnership().contains("roundingPower"));
+        QTRY_VERIFY(!window->property("reloading").toBool());
+        QTRY_VERIFY(window->property("geometryStatus").toString().contains("roundingPower"));
+    }
+
+    void reopenAllDrafts() {
+        QTemporaryDir dir;
+        for (auto sub : {"hypr", "current/theme", "omarchy/themes/demo"})
+            QVERIFY(QDir(dir.path()).mkpath(sub));
+        const auto command = dir.filePath("refresh");
+        QVERIFY(write(command, "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncp omarchy/themes/demo/colors.toml current/theme/colors.toml\n"));
+        QVERIFY(QFile::setPermissions(command, QFile::ReadOwner | QFile::ExeOwner));
+        QVERIFY(write(dir.filePath("current/theme.name"), "demo\n"));
+        QVERIFY(write(dir.filePath("omarchy/themes/demo/colors.toml"), "accent = \"#112233\"\n"));
+        QVERIFY(QFile::copy(dir.filePath("omarchy/themes/demo/colors.toml"), dir.filePath("current/theme/colors.toml")));
+        QVERIFY(write(dir.filePath("omarchy/shell.json"), R"({"bar":{"position":"top"}})"));
+        {
+            Backend writer(dir.path(), command);
+            QVERIFY(writer.preview({{"outer",12},{"bar.position","right"}},
+                                   {{"bar.position","right"}}, {{"outer",12}}).isEmpty());
+            QSignalSpy finished(&writer, &Backend::themeFinished);
+            QVERIFY(writer.changeTheme("preview", "demo", {{"accent","#abcdef"},{"mode","dark"},{"muted","#667788"}},
+                                       {{"baseAccent","#abcdef"}}).isEmpty());
+            QVERIFY(finished.wait());
+            QVERIFY(finished.first().first().toString().isEmpty());
+        }
+        Backend backend(dir.path(), command);
+        Theme theme(dir.filePath("current"));
+        Translator translator(dir.filePath("language"));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = engine.rootObjects().first();
+        QTRY_VERIFY(!backend.recoveryNeeded() && window->property("action").toString().isEmpty());
+        const auto cfg = window->property("cfg").value<QJSValue>();
+        QCOMPARE(cfg.property("outer").toInt(), 12);
+        QCOMPARE(cfg.property("bar.position").toString(), "right");
+        QCOMPARE(cfg.property("baseAccent").toString(), "#abcdef");
+        QCOMPARE(backend.currentTheme()["colors"].toMap()["accent"].toString(), "#112233");
+        QCOMPARE(backend.currentBar()["bar.position"].toString(), "top");
+        QVERIFY(!QFile::exists(dir.filePath("hypr/rice-studio.lua")));
+        QVERIFY(!window->property("live").toBool());
+    }
+
+    void combinedRecovery() {
+        for (const bool conflict : {false, true}) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            for (auto sub : {"hypr", "current/theme", "omarchy/themes/demo"})
+                QVERIFY(QDir(dir.path()).mkpath(sub));
+            const auto palette = dir.filePath("omarchy/themes/demo/colors.toml");
+            const auto shell = dir.filePath("omarchy/shell.json");
+            const auto lua = dir.filePath("hypr/rice-studio.lua");
+            const auto command = dir.filePath("refresh");
+            QVERIFY(write(command, "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncp omarchy/themes/demo/colors.toml current/theme/colors.toml\n"));
+            QVERIFY(QFile::setPermissions(command, QFile::ReadOwner | QFile::ExeOwner));
+            QVERIFY(write(dir.filePath("current/theme.name"), "demo\n"));
+            QVERIFY(write(dir.filePath("current/theme/colors.toml"), "accent = \"#abcdef\"\n"));
+            QVERIFY(write(shell, R"({"bar":{"position":"top"}})"));
+            {
+                Backend writer(dir.path(), command);
+                QVERIFY(writer.write("saved", {{"outer",7}}).isEmpty());
+                QVERIFY(writer.preview({{"outer",12},{"bar.position","right"}},
+                                       {{"bar.position","right"}}, {{"outer",12}}).isEmpty());
+            }
+            const auto journal = dir.filePath("ricestudio/preview.json");
+            QVERIFY(write(journal, R"({"slug":"demo","pending":true,"before":{"colors.toml":"b2xkCg=="},"intended":{"colors.toml":"bmV3Cg=="}})"));
+            QVERIFY(write(palette, conflict ? "new\n" : "external\n"));
+            if (conflict)
+                QVERIFY(write(lua, "external\n"));
+            Backend restarted(dir.path(), command);
+            QCOMPARE(restarted.recoveredDraft().value("outer").toInt(), 12);
+            QCOMPARE(restarted.recoveredDraft().value("bar.position").toString(), "right");
+            QCOMPARE(restarted.previewConflicts().isEmpty(), !conflict);
+            QCOMPARE(restarted.currentBar().value("bar.position").toString(), conflict ? "right" : "top");
+            QSignalSpy finished(&restarted, &Backend::themeFinished);
+            auto recover = [&] {
+                QVERIFY(restarted.changeTheme("recover", "demo", {}, {}).isEmpty());
+                QVERIFY(finished.wait());
+            };
+            recover();
+            if (!conflict) {
+                QVERIFY(!finished.takeFirst().first().toString().isEmpty());
+                QVERIFY(restarted.recoveryNeeded());
+                QFile external(palette);
+                QVERIFY(external.open(QIODevice::ReadOnly));
+                QCOMPARE(external.readAll(), "external\n");
+                QVERIFY(!QFile::exists(lua));
+                QVERIFY(write(palette, "new\n"));
+                recover();
+            } else {
+                QCOMPARE(restarted.previewConflicts().size(), 1);
+                QVERIFY(restarted.restorePreview().isEmpty());
+            }
+            QVERIFY(finished.takeFirst().first().toString().isEmpty());
+            QVERIFY(!restarted.recoveryNeeded());
+            QVERIFY(!QFile::exists(lua));
+            QCOMPARE(restarted.currentBar().value("bar.position").toString(), "top");
+            Backend again(dir.path(), command);
+            QVERIFY(again.recoveredDraft().isEmpty());
+            QVERIFY(!again.recoveryNeeded());
+        }
+    }
+
+    void recoveredEditor() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("hypr"));
+        {
+            Backend writer(dir.path());
+            QVERIFY(writer.write("saved", {{"outer", 7}}).isEmpty());
+            QVERIFY(writer.preview({{"outer", 12}}, {}, {{"outer", 12}}).isEmpty());
+        }
+        Backend backend(dir.path());
+        Theme theme(dir.filePath("current"));
+        Translator translator(dir.filePath("language"));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = engine.rootObjects().first();
+        for (auto name : {"cfg", "applied", "saved"})
+            QCOMPARE(window->property(name).value<QJSValue>().property("outer").toInt(),
+                     QByteArray(name) == "cfg" ? 12 : 7);
+        QVERIFY(!window->property("live").toBool());
+        QVERIFY(window->property("dirty").toBool());
+        QVERIFY(!window->property("notice").toString().isEmpty());
+    }
+
+    void committedRestart() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("hypr"));
+        {
+            Backend writer(dir.path());
+            QVERIFY(writer.preview({{"outer", 12}}, {}, {{"outer", 12}}).isEmpty());
+            QVERIFY(writer.write("saved", {{"outer", 12}}).isEmpty());
+            QVERIFY(write(dir.filePath("ricestudio/reload-pending"), "pending"));
+        }
+        Backend restarted(dir.path());
+        QVERIFY(restarted.recoveredDraft().isEmpty());
+        QCOMPARE(restarted.read("saved").value("outer").toInt(), 12);
+        QVERIFY(QFile::exists(dir.filePath("hypr/rice-studio.lua")));
+        QCOMPARE(restarted.property("desktopStatus").toMap().value("Hyprland").toString(),
+                 "Written · reload failed");
+        QVERIFY(write(dir.filePath("ricestudio/desktop-preview.json"), "{broken"));
+        Backend damaged(dir.path());
+        QVERIFY(!damaged.recoveryError().isEmpty());
+        QVERIFY(!damaged.preview({}, {}, {{"outer", 7}}).isEmpty());
+        QCOMPARE(damaged.read("live").value("outer").toInt(), 12);
+    }
+
+    void conflictBlocksEntirePreview() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        QVERIFY(QDir(dir.path()).mkpath("hypr"));
+        const auto lua = dir.filePath("hypr/rice-studio.lua");
+        const auto shell = dir.filePath("omarchy/shell.json");
+        const auto original = QByteArray("-- original Lua with comments\n");
+        QVERIFY(write(lua, original));
+        Backend backend(dir.path());
+        QVERIFY(backend.preview({{"outer", 0}}, {{"bar.position", "right"}}, {{"outer", 0}}).isEmpty());
+        QVERIFY(write(lua, "-- edited"));
+        QVERIFY(!backend.preview({{"outer", 7}}, {{"bar.position", "left"}}, {{"outer", 7}}).isEmpty());
+        QCOMPARE(backend.currentBar().value("bar.position").toString(), "right");
+        QCOMPARE(backend.read("live").value("outer").toInt(), 0);
+        QCOMPARE(backend.previewConflicts(), QStringList{lua});
+        QVERIFY(write(lua, "-- edited again"));
+        QVERIFY(!backend.restorePreview().isEmpty());
+        QVERIFY(QFile::exists(shell));
+        QCOMPARE(backend.previewConflicts(), QStringList{lua});
+        QVERIFY(backend.restorePreview().isEmpty());
+        QVERIFY(!QFile::exists(shell));
+        QFile restored(lua);
+        QVERIFY(restored.open(QIODevice::ReadOnly));
+        QCOMPARE(restored.readAll(), original);
+        QFile copy(backend.property("desktopStatus").toMap().value("Backup").toString() + "/rice-studio.lua");
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), "-- edited again");
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -392,6 +873,339 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
+    void flushStaysInEditorUntilSave_data() {
+        QTest::addColumn<bool>("existing");
+        QTest::addColumn<bool>("explicitOff");
+        QTest::addColumn<bool>("externalEdit");
+        QTest::newRow("fresh") << false << false << false;
+        QTest::newRow("external-edit") << false << false << true;
+        QTest::newRow("existing") << true << false << false;
+        QTest::newRow("save-with-live-off") << false << true << false;
+    }
+
+    void flushStaysInEditorUntilSave() {
+        QFETCH(bool, existing);
+        QFETCH(bool, explicitOff);
+        QFETCH(bool, externalEdit);
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const auto oldHome = qgetenv("HOME");
+        const auto oldPath = qgetenv("PATH");
+        const auto restoreEnvironment = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            qputenv("PATH", oldPath);
+        });
+        const auto command = home.filePath("hyprctl");
+        QVERIFY(write(command, R"sh(#!/bin/sh
+if [ "$*" = "reload config-only" ]; then
+    echo reload >> "$HOME/calls"
+    if [ -f "$HOME/fail-reload" ]; then exit 1; fi
+fi
+)sh"));
+        QVERIFY(QFile::setPermissions(command, QFile::ReadOwner | QFile::ExeOwner));
+        QVERIFY(QFileInfo(command).isExecutable());
+
+        qputenv("HOME", home.path().toUtf8());
+        qputenv("PATH", home.path().toUtf8() + ":" + oldPath);
+        QCOMPARE(QDir::homePath(), home.path());
+        const QDir config(home.filePath(".config"));
+        QVERIFY(config.mkpath("hypr"));
+        QVERIFY(config.mkpath("omarchy"));
+        QVERIFY(config.mkpath("ricestudio"));
+        const auto lua = config.filePath("hypr/rice-studio.lua");
+        const auto live = config.filePath("ricestudio/live.json");
+        const auto saved = config.filePath("ricestudio/saved.json");
+        const QByteArray originalLua = "-- Managed by Rice Studio\nhl.config({general={gaps_out=12}})\n";
+        const QByteArray originalJson = "{ \"outer\": 12 }\n";
+        if (existing) {
+            QVERIFY(write(lua, originalLua));
+            QVERIFY(write(live, originalJson));
+            QVERIFY(write(saved, originalJson));
+        }
+
+        Backend backend(config.path());
+        Theme theme(config.filePath("current"));
+        Translator translator(home.filePath("language"));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        if (explicitOff)
+            window->setProperty("live", false);
+        window->setProperty("page", 2);
+        QTRY_VERIFY(item(window->contentItem(), "preset-Flush"));
+        auto *flush = item(window->contentItem(), "preset-Flush");
+        auto *specimen = item(window->contentItem(), "window-specimen");
+        QVERIFY(specimen);
+        const auto outer = [](QObject *object, const char *name) {
+            return object->property(name).value<QJSValue>().toVariant().toMap().value("outer", -1).toInt();
+        };
+        const int baseline = existing ? 12 : 7;
+        QCOMPARE(outer(specimen, "values"), baseline);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          flush->mapToScene(flush->boundingRect().center()).toPoint());
+        QTRY_COMPARE(outer(window, "cfg"), 0);
+        QTest::qWait(250); // Allow the 105 ms geometry debounce to fire.
+        QCOMPARE(outer(specimen, "values"), 0);
+        QVERIFY(window->property("dirty").toBool());
+        const auto checkFile = [&](const QString &path, const QByteArray &original) {
+            QFile file(path);
+            if (existing) {
+                QVERIFY(file.open(QIODevice::ReadOnly));
+                QCOMPARE(file.readAll(), original);
+            } else {
+                QVERIFY(!file.exists());
+            }
+        };
+        checkFile(lua, originalLua);
+        checkFile(live, originalJson);
+        checkFile(saved, originalJson);
+        QCOMPARE(lines(home.filePath("calls")), 0);
+        QVERIFY(!window->property("live").toBool());
+        QCOMPARE(outer(window, "applied"), baseline);
+        QCOMPARE(outer(window, "saved"), baseline);
+
+        const auto click = [&](QQuickItem *control) {
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              control->mapToScene(control->boundingRect().center()).toPoint());
+        };
+        const auto calls = home.filePath("calls");
+        int reloads = 0;
+        if (externalEdit) {
+            auto *toggle = item(window->contentItem(), "live-desktop");
+            auto *discard = item(window->contentItem(), "discard-all");
+            QVERIFY(toggle && discard && discard->isEnabled());
+            click(toggle);
+            QTRY_COMPARE(lines(calls), 1);
+            QFile file(lua);
+            QVERIFY(file.open(QIODevice::ReadWrite));
+            const auto timestamp = file.fileTime(QFileDevice::FileModificationTime);
+            auto external = file.readAll();
+            QVERIFY(external.contains("gaps_out=0"));
+            external.replace("gaps_out=0", "gaps_out=19");
+            QVERIFY(file.seek(0));
+            QCOMPARE(file.write(external), external.size());
+            QVERIFY(file.flush());
+            QVERIFY(file.setFileTime(timestamp, QFileDevice::FileModificationTime));
+            file.close();
+            QCOMPARE(QFileInfo(lua).lastModified(), timestamp);
+            QFile snapshot(live);
+            QVERIFY(snapshot.open(QIODevice::ReadOnly));
+            const auto before = snapshot.readAll();
+            QCOMPARE(backend.read("live").value("outer", -1).toInt(), 0);
+            click(discard);
+            QTest::qWait(250); // Include the deferred geometry write.
+            QCOMPARE(outer(window, "cfg"), 0);
+            QCOMPARE(outer(window, "applied"), 0);
+            QCOMPARE(outer(window, "saved"), baseline);
+            QVERIFY(window->property("live").toBool());
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), external);
+            QFile after(live);
+            QVERIFY(after.open(QIODevice::ReadOnly));
+            QCOMPARE(after.readAll(), before);
+            QVERIFY(!QFile::exists(saved));
+            QCOMPARE(lines(calls), 1);
+            auto *dialog = window->findChild<QObject *>("preview-conflict");
+            QVERIFY(dialog);
+            QTRY_VERIFY(dialog->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(dialog, "reject"));
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+            QVERIFY(window->property("live").toBool());
+            QCOMPARE(outer(window, "cfg"), 0);
+            const auto cancelConflict = [&] {
+                QTRY_VERIFY(dialog->property("visible").toBool());
+                QVERIFY(QMetaObject::invokeMethod(dialog, "reject"));
+                QTRY_VERIFY(!dialog->property("visible").toBool());
+                QCOMPARE(outer(window, "cfg"), 0);
+                QVERIFY(window->property("live").toBool());
+            };
+            auto *reset = item(window->contentItem(), "reset-tab");
+            QVERIFY(reset);
+            click(reset);
+            cancelConflict();
+            click(toggle);
+            cancelConflict();
+            QVERIFY(toggle->property("checked").toBool());
+            QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+            cancelConflict();
+            QVERIFY(!QFile::exists(saved));
+            QVERIFY(!window->close());
+            auto *ask = window->findChild<QObject *>("close-all-dialog");
+            QVERIFY(ask);
+            QTRY_VERIFY(ask->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(ask, "discarded"));
+            QVERIFY(QMetaObject::invokeMethod(ask, "close"));
+            cancelConflict();
+            auto *soft = item(window->contentItem(), "preset-Soft");
+            QVERIFY(soft);
+            click(soft);
+            QTest::qWait(250);
+            QCOMPARE(outer(window, "cfg"), 18);
+            QCOMPARE(outer(window, "applied"), 0);
+            QCOMPARE(lines(calls), 1);
+            QFile preserved(lua);
+            QVERIFY(preserved.open(QIODevice::ReadOnly));
+            QCOMPARE(preserved.readAll(), external);
+            auto *review = item(window->contentItem(), "review-preview");
+            QVERIFY(review && review->isVisible());
+            click(review);
+            QTRY_VERIFY(dialog->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(dialog, "reset"));
+            QTRY_COMPARE(lines(calls), 2);
+            QTRY_VERIFY(!window->property("reloading").toBool());
+            QCOMPARE(outer(window, "cfg"), baseline);
+            QCOMPARE(outer(window, "applied"), baseline);
+            QVERIFY(!QFile::exists(lua));
+            QVERIFY(!QFile::exists(live));
+            QVERIFY(window->property("conflictPaths").toString().isEmpty());
+            return;
+        }
+        if (existing) {
+            auto *liveSwitch = item(window->contentItem(), "live-desktop");
+            QVERIFY(liveSwitch);
+            click(liveSwitch);
+            QTRY_COMPARE(lines(calls), 1);
+            QCOMPARE(outer(window, "applied"), 0);
+            QCOMPARE(outer(window, "saved"), baseline);
+            QCOMPARE(backend.read("live").value("outer", -1).toInt(), 0);
+            click(liveSwitch);
+            QTRY_COMPARE(lines(calls), 2);
+            QCOMPARE(outer(window, "cfg"), 0);
+            QCOMPARE(outer(window, "applied"), baseline);
+            QCOMPARE(outer(window, "saved"), baseline);
+            QCOMPARE(backend.read("live").value("outer", -1).toInt(), baseline);
+            checkFile(saved, originalJson);
+            QFile restored(lua);
+            QVERIFY(restored.open(QIODevice::ReadOnly));
+            QVERIFY(restored.readAll().contains("gaps_out=12"));
+            reloads = 2;
+        }
+
+        if (explicitOff) {
+            window->setProperty("page", 1);
+            QTRY_VERIFY(item(window->contentItem(), "preset-Slim"));
+            click(item(window->contentItem(), "preset-Slim"));
+            window->setProperty("page", 2);
+            auto *reset = item(window->contentItem(), "reset-tab");
+            auto *discard = item(window->contentItem(), "discard-all");
+            auto *apply = item(window->contentItem(), "apply-all");
+            QVERIFY(reset && discard && apply);
+            QVERIFY(reset->isVisible() && reset->isEnabled());
+            const auto position = [](QQuickItem *button) {
+                return button->mapToScene(button->boundingRect().center());
+            };
+            QVERIFY(position(reset).y() > window->height() * 0.8);
+            QVERIFY(position(reset).x() < window->width() / 2);
+            QCOMPARE(position(discard).y(), position(apply).y());
+            QVERIFY(position(discard).x() < position(apply).x());
+            const auto barHeight = [&] {
+                return window->property("cfg").value<QJSValue>().property("bar.size-horizontal").toInt();
+            };
+            QCOMPARE(barHeight(), 26);
+            click(reset);
+            QCOMPARE(outer(window, "cfg"), baseline);
+            QCOMPARE(barHeight(), 26);
+            QVERIFY(!reset->isEnabled());
+            QVERIFY(discard->isEnabled() && apply->isEnabled());
+            QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+            QCOMPARE(outer(window, "cfg"), 0);
+            click(discard);
+            QCOMPARE(outer(window, "cfg"), baseline);
+            QCOMPARE(barHeight(), 32);
+            QVERIFY(!window->property("dirty").toBool());
+            QVERIFY(!discard->isEnabled() && !apply->isEnabled());
+            QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+            QCOMPARE(outer(window, "cfg"), 0);
+            QCOMPARE(barHeight(), 26);
+            QCOMPARE(lines(calls), 0);
+            QVERIFY(write(home.filePath("fail-reload"), "fail"));
+        }
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QVERIFY2(window->property("error").toString().isEmpty(), qPrintable(window->property("error").toString()));
+        QTRY_COMPARE(lines(calls), reloads + 1);
+        QFile generated(lua);
+        QVERIFY(generated.open(QIODevice::ReadOnly));
+        QVERIFY(generated.readAll().contains("gaps_out=0"));
+        QCOMPARE(backend.read("saved").value("outer", -1).toInt(), 0);
+        QCOMPARE(backend.read("live").value("outer", -1).toInt(), 0);
+        QVERIFY(!window->property("dirty").toBool());
+
+        if (explicitOff) {
+            QCOMPARE(backend.read("saved").value("bar.size-horizontal").toInt(), 26);
+            QTRY_VERIFY(window->property("reloadFailed").toBool());
+            QVERIFY(QFile::remove(home.filePath("fail-reload")));
+            const QByteArray external = "-- external edit\n";
+            QVERIFY(write(lua, external));
+            auto *retry = item(window->contentItem(), "apply-all");
+            QVERIFY(retry && retry->isEnabled());
+            click(retry);
+            QTRY_COMPARE(lines(calls), 2);
+            QTRY_COMPARE(backend.property("desktopStatus").toMap().value("Hyprland").toString(),
+                         QString("Reload accepted"));
+            QFile untouched(lua);
+            QVERIFY(untouched.open(QIODevice::ReadOnly));
+            QCOMPARE(untouched.readAll(), external);
+        }
+        if (!existing)
+            return;
+
+        // Recreate the editor from the files written by Save.
+        window->close();
+        QQmlApplicationEngine reopened;
+        reopened.rootContext()->setContextProperty("translator", &translator);
+        reopened.rootContext()->setContextProperty("theme", &theme);
+        reopened.rootContext()->setContextProperty("backend", &backend);
+        reopened.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!reopened.rootObjects().isEmpty());
+        window = qobject_cast<QQuickWindow *>(reopened.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->setProperty("page", 2);
+        QTRY_VERIFY(item(window->contentItem(), "preset-Soft"));
+        QVERIFY(!window->property("live").toBool());
+        for (auto name : {"cfg", "applied", "saved"})
+            QCOMPARE(outer(window, name), 0);
+
+        auto *liveSwitch = item(window->contentItem(), "live-desktop");
+        auto *soft = item(window->contentItem(), "preset-Soft");
+        QVERIFY(liveSwitch);
+        click(liveSwitch);
+        click(soft);
+        QCOMPARE(outer(window, "cfg"), 18);
+        QCOMPARE(outer(window, "applied"), 0);
+        click(liveSwitch);
+        QTest::qWait(250);
+        QCOMPARE(outer(window, "cfg"), 18);
+        QCOMPARE(outer(window, "applied"), 0);
+        QCOMPARE(backend.read("live").value("outer", -1).toInt(), 0);
+        QCOMPARE(lines(calls), 3);
+
+        click(liveSwitch);
+        QTRY_COMPARE(lines(calls), 4);
+        QCOMPARE(outer(window, "applied"), 18);
+        QVERIFY(!window->close());
+        auto *dialog = window->findChild<QObject *>("close-all-dialog");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "discarded"));
+        QTRY_COMPARE(lines(calls), 5);
+        QTest::qWait(250);
+        QCOMPARE(lines(calls), 5);
+        for (auto name : {"cfg", "applied", "saved"})
+            QCOMPARE(outer(window, name), 0);
+        QCOMPARE(backend.read("live").value("outer", -1).toInt(), 0);
+        QCOMPARE(backend.read("saved").value("outer", -1).toInt(), 0);
+        QFile discarded(lua);
+        QVERIFY(discarded.open(QIODevice::ReadOnly));
+        QVERIFY(discarded.readAll().contains("gaps_out=0"));
+    }
+
     void windowLoadsAndAnswersTheKeyboard() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
@@ -461,6 +1275,14 @@ echo $$ >current/theme.generation
         QVERIFY(lightest - darkest > 60);
 
         QDir(dir.path()).mkdir("hypr");
+        // This interaction exercises desktop writes with Live explicitly enabled.
+        if (!window->property("live").toBool()) {
+            auto *liveSwitch = item(window->contentItem(), "live-desktop");
+            QVERIFY(liveSwitch);
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              liveSwitch->mapToScene(liveSwitch->boundingRect().center()).toPoint());
+        }
+        QVERIFY(window->property("live").toBool());
         window->setProperty("page",2);
         QTest::qWait(50);
         auto *flush=item(window->contentItem(),"preset-Flush");
@@ -756,6 +1578,13 @@ echo $$ >current/theme.generation
         QTRY_VERIFY(item(window->contentItem(), "saved-component-4"));
         QTRY_VERIFY(item(window->contentItem(), "default-component-0"));
         QTest::qWait(200);
+        click("preset-filter-1");
+        QTRY_VERIFY(!item(window->contentItem(), "saved-component-0"));
+        QVERIFY(item(window->contentItem(), "default-component-0"));
+        click("preset-filter-2");
+        QTRY_VERIFY(!item(window->contentItem(), "default-component-0"));
+        QTRY_VERIFY(item(window->contentItem(), "saved-component-0"));
+        QTest::qWait(100);
         click("delete-component-0");
         QTRY_VERIFY(item(window->contentItem(), "confirm-delete"));
         QTest::qWait(200);

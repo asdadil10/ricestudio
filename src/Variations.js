@@ -213,9 +213,13 @@ function options(cfg, start, page, settings) {
     const selected = groups(page, cfg).filter(group => settings.aspects.includes(group.label))
     const keys = selected.reduce((keys, group) => keys.concat(group.keys), [])
     const pins = cfg._pins.split(",")
-    const free = keys.filter(key => !pins.includes(key))
+    // Preserve a four-sided gap until the user explicitly chooses a uniform value.
+    const free = keys.filter(key => !pins.includes(key) &&
+        (!(key === "inner" || key === "outer") || typeof cfg[key] === "number"))
     if (!free.length)
-        return {items:[], status:keys.length ? "All selected settings are protected by pins." : "Select an aspect in Variation settings."}
+        return {items:[], status:keys.some(key => !pins.includes(key))
+            ? "Mixed gaps are preserved. Choose a uniform gap or another aspect."
+            : keys.length ? "All selected settings are protected by pins." : "Select an aspect in Variation settings."}
 
     const level = ranges.indexOf(settings.range)
     const domains = free.map(key => domain(Cat.fields.find(field => field.key === key), cfg[key], level, settings.preserve))

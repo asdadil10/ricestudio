@@ -201,6 +201,15 @@ def capture(folder, keys):
     return result
 
 
+def check_restore(folder, tx):
+    # A crash may leave any mix of original and staged files.
+    intended = tx.get('intended', {'colors.toml': tx.get('palette')})
+    for key, value in capture(folder, tx['before']).items():
+        if value != tx['before'][key] and (key not in intended or value != intended[key]):
+            raise ValueError(f'Theme changed outside Rice Studio at {folder / key}. '
+                             'Review the file and preview.json before retrying recovery.')
+
+
 def restore(folder, files):
     for key, value in files.items():
         put(folder / name(key), None if value is None else base64.b64decode(value))
@@ -239,6 +248,11 @@ def run(config, current, command, request):
         if previous.is_symlink():
             raise ValueError('Preview folder is now a symlink')
         if old.get('pending'):
+            check_restore(previous, old)
+            if old.get('changes_record'):
+                prior = state / 'themes' / (old['slug'] + '.json')
+                if read(prior) not in (old['record_before'], old.get('record_after', {})):
+                    raise ValueError(f'Theme settings changed outside Rice Studio at {prior}')
             restore(previous, old['before'])
             if old.get('changes_record'):
                 previous_record = state / 'themes' / (old['slug'] + '.json')
@@ -283,8 +297,15 @@ def run(config, current, command, request):
         raise ValueError('Theme changed during preparation')
     tx = dict(slug=slug, pending=True, before=before,
               palette=base64.b64encode(files.get('colors.toml') or b'').decode() if action != 'reset' else '')
+    tx['intended'] = files if action == 'reset' else {
+        key: base64.b64encode(value).decode() for key, value in files.items()}
+    if action in ('preview', 'save'):
+        tx['draft'] = request.get('inputs', {})
     if action in ('save', 'reset'):
-        tx.update(changes_record=True, record_before=original)
+        after = {} if action == 'reset' else dict(
+            before={**before, **original.get('before', {})},
+            written=tx['intended'], inputs=request['inputs'])
+        tx.update(changes_record=True, record_before=original, record_after=after)
     store(journal, tx)
     try:
         if action == 'reset':
@@ -302,18 +323,19 @@ def run(config, current, command, request):
             message = (message + ' VS Code uses the bundled theme.').strip()
         if active() != slug:
             raise ValueError('Another theme was selected')
+        check_restore(folder, tx)
         if action == 'preview':
             restore(folder, before)
             store(journal, dict(tx, pending=False, details=message))
         else:
             if action == 'save':
-                store(record, dict(before={**before, **original.get('before', {})},
-                                   written=capture(folder, files), inputs=request['inputs']))
+                store(record, after)
             else:
                 record.unlink()
             journal.unlink(missing_ok=True)
         return message
     except Exception as error:
+        check_restore(folder, tx)
         restore(folder, before)
         if tx.get('changes_record'):
             if original:

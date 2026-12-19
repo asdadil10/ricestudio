@@ -11,6 +11,7 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QTemporaryDir>
 #include <QUrl>
 #include <memory>
 #include <vector>
@@ -20,7 +21,12 @@ Backend::Backend(QString dir, QString themeCommand)
                             : themeCommand),
       current(dir.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current"
                             : dir + "/current"),
-      base(dir.isEmpty() ? QDir::homePath() + "/.config" : dir) {}
+      base(dir.isEmpty() ? QDir::homePath() + "/.config" : dir) {
+  if (QFile::exists(reloadMarker()))
+    desktopStatus["Hyprland"] = "Written · reload failed";
+  if (!qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT"))
+    recoverDesktop();
+}
 static bool valid(const QString &name) {
   return QStringList{"live", "saved", "looks", "drafts", "preferences", "components"}
       .contains(name);
@@ -48,8 +54,20 @@ QString Backend::write(QString name, QVariantMap data) {
   if (!valid(name))
     return "Unknown profile";
   QDir().mkpath(base + "/ricestudio");
-  return save(base + "/ricestudio/" + name + ".json",
-              QJsonDocument::fromVariant(data).toJson());
+  const auto bytes = QJsonDocument::fromVariant(data).toJson();
+  if (name == "saved" && !tracked.isEmpty()) {
+    QFile file(journal());
+    if (!file.open(QIODevice::ReadOnly))
+      return file.errorString();
+    auto record = QJsonDocument::fromJson(file.readAll()).object();
+    if (record.isEmpty())
+      return "Cannot validate desktop preview";
+    record["commit"] = QString::fromLatin1(bytes.toBase64());
+    const auto error = save(journal(), QJsonDocument(record).toJson());
+    if (!error.isEmpty())
+      return error;
+  }
+  return save(base + "/ricestudio/" + name + ".json", bytes);
 }
 static const QStringList barSections{"left",      "centerBegin", "center",
                                      "centerEnd", "right",       "tray"};
@@ -125,6 +143,171 @@ QVariantMap Backend::currentBar() const {
   return result;
 }
 
+bool Backend::inspect(const QString &path, Snapshot &result) {
+  QFileInfo info(path);
+  if (info.isSymLink() || (info.exists() && !info.isFile()))
+    return false;
+  result = {};
+  if (!info.exists())
+    return true;
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly))
+    return false;
+  result = {true, file.readAll()};
+  return file.error() == QFileDevice::NoError;
+}
+
+void Backend::finishPreview() {
+  if (QFile::exists(journal()) && !QFile::remove(journal()))
+    blocked = "Cannot clear " + journal();
+  tracked.clear();
+  reviewed.clear();
+  recovered.clear();
+}
+
+void Backend::recoverDesktop() {
+  Snapshot raw;
+  blocked = "Cannot verify recovery file · " + journal();
+  if (!inspect(journal(), raw))
+    return;
+  if (!raw.exists) {
+    blocked.clear();
+    return;
+  }
+  const auto record = QJsonDocument::fromJson(raw.bytes).object();
+  const auto files = record["files"].toObject();
+  if (record["version"].toInt() != 1 || !record["draft"].isObject() ||
+      !files.contains("ricestudio/live.json"))
+    return;
+  const QStringList allowed{"hypr/rice-studio.lua", "omarchy/shell.json",
+                            "omarchy/shell.toml", "ricestudio/live.json"};
+  const auto decode = [](QJsonValue value, Snapshot &out) {
+    if (value.isNull())
+      return true;
+    if (!value.isString())
+      return false;
+    auto encoded = value.toString().toLatin1();
+    out = {true, QByteArray::fromBase64(encoded)};
+    return out.bytes.toBase64() == encoded;
+  };
+  QMap<QString, PreviewFile> pending;
+  for (auto it = files.begin(); it != files.end(); ++it) {
+    const auto row = it.value().toArray();
+    Snapshot original, previous, intended, currentFile;
+    if (!allowed.contains(it.key()) || row.size() != 3 ||
+        !decode(row[0], original) || !decode(row[1], previous) ||
+        !decode(row[2], intended) || !intended.exists)
+      return;
+    const auto path = base + "/" + it.key();
+    if (inspect(path, currentFile) &&
+        (currentFile == previous || currentFile == original))
+      intended = currentFile;
+    pending.insert(path, {original, intended});
+  }
+  if (record.contains("commit")) {
+    Snapshot expected, actual;
+    if (!decode(record["commit"], expected) || !expected.exists ||
+        !inspect(base + "/ricestudio/saved.json", actual))
+      return;
+    if (actual == expected) {
+      blocked.clear();
+      finishPreview();
+      return;
+    }
+  }
+  blocked.clear();
+  tracked = pending;
+  recovered = record["draft"].toObject().toVariantMap();
+  if (!previewConflicts().isEmpty())
+    return;
+  const auto draft = recovered;
+  const auto error = restorePreview();
+  recovered = draft;
+  if (!error.isEmpty())
+    blocked = error;
+}
+
+QStringList Backend::previewConflicts() {
+  if (!blocked.isEmpty())
+    return {blocked};
+  reviewed.clear();
+  QStringList conflicts;
+  for (auto it = tracked.cbegin(); it != tracked.cend(); ++it) {
+    Snapshot current;
+    if (!inspect(it.key(), current)) {
+      conflicts << it.key();
+    } else if (!(current == it->written)) {
+      conflicts << it.key();
+      reviewed.insert(it.key(), current);
+    }
+  }
+  return conflicts;
+}
+
+// User explicitly chose to discard the entire preview. Never authorize a
+// different version of a file from the one shown for review.
+QString Backend::restorePreview() {
+  if (!blocked.isEmpty())
+    return blocked;
+  QMap<QString, Snapshot> before;
+  for (auto it = tracked.cbegin(); it != tracked.cend(); ++it) {
+    Snapshot current;
+    if (!inspect(it.key(), current) ||
+        !(current == reviewed.value(it.key(), it->written)))
+      return "Review changes again · " + it.key();
+    before.insert(it.key(), current);
+  }
+  QTemporaryDir backup(base + "/ricestudio/external-XXXXXX");
+  if (!backup.isValid())
+    return backup.errorString();
+  backup.setAutoRemove(reviewed.isEmpty());
+  for (auto it = reviewed.cbegin(); it != reviewed.cend(); ++it) {
+    if (!it->exists)
+      continue;
+    const auto error = save(backup.filePath(QFileInfo(it.key()).fileName()), it->bytes);
+    if (!error.isEmpty())
+      return error;
+  }
+  const auto replace = [this](const QString &path, const Snapshot &snapshot) {
+    if (snapshot.exists)
+      return save(path, snapshot.bytes);
+    return QFile::remove(path) ? QString{} : "Cannot remove " + path;
+  };
+  const bool windows = tracked.contains(base + "/hypr/rice-studio.lua");
+  if (windows && base == QDir::homePath() + "/.config") {
+    const auto error = save(reloadMarker(), "pending");
+    if (!error.isEmpty())
+      return error;
+  }
+  QStringList restored;
+  for (auto it = tracked.cbegin(); it != tracked.cend(); ++it) {
+    const auto path = it.key();
+    if (before[path] == it->original)
+      continue;
+    Snapshot current;
+    QString error = inspect(path, current) && current == before[path]
+                        ? replace(path, it->original)
+                        : "Review changes again · " + path;
+    if (!error.isEmpty()) {
+      for (const auto &done : restored) {
+        if (!inspect(done, current) || !(current == tracked[done].original) ||
+            !replace(done, before[done]).isEmpty())
+          error += " · rollback failed for " + done;
+      }
+      return error;
+    }
+    restored.prepend(path);
+  }
+  finishPreview();
+  desktopStatus.remove("Desktop");
+  if (!backup.autoRemove())
+    desktopStatus["Backup"] = backup.path();
+  emit desktopStatusChanged();
+  if (windows && base == QDir::homePath() + "/.config")
+    reloadHyprland();
+  return {};
+}
+
 QString Backend::preview(QVariantMap data, QVariantMap shell,
                          QVariantMap window) {
   if (switching)
@@ -134,6 +317,9 @@ QString Backend::preview(QVariantMap data, QVariantMap shell,
     emit desktopStatusChanged();
     return message;
   };
+  const auto conflicts = previewConflicts();
+  if (!conflicts.isEmpty())
+    return fail("Changed externally · " + conflicts.join(", "));
   struct Target {
     QString label, path;
     QByteArray contents, previous;
@@ -289,16 +475,47 @@ QString Backend::preview(QVariantMap data, QVariantMap shell,
     auto n = [&](QString k, int min, int max) {
       return qBound(min, window.value(k).toInt(), max);
     };
-    QString lua = "-- Managed by Rice "
-                  "Studio\nhl.config({general={gaps_in=%1,gaps_out=%2,border_"
-                  "size=%3},decoration={rounding=%4}})\n";
-    lua = lua.arg(n("inner", 0, 20))
-              .arg(n("outer", 0, 40))
-              .arg(n("border", 0, 6))
-              .arg(n("corners", 0, 32));
-    if (n("inner", 0, 20) == 3 && n("outer", 0, 40) == 7 &&
-        n("border", 0, 6) == 1 && n("corners", 0, 32) == 9)
-      lua = "-- Managed by Rice Studio\n";
+    const auto owned = window.contains("_ownedGeometry")
+                           ? window.value("_ownedGeometry").toStringList()
+                           : window.keys();
+    QStringList general, sections;
+    for (const QString &key : {QStringLiteral("inner"), QStringLiteral("outer")}) {
+      if (!owned.contains(key))
+        continue;
+      const auto parts = window.value(key).toString().split(' ');
+      if (parts.size() != 1 && parts.size() != 4)
+        return fail("Invalid gap count for " + key);
+      QStringList sides;
+      for (const auto &part : parts) {
+        bool ok;
+        const int gap = part.toInt(&ok);
+        if (!ok || gap < 0)
+          return fail("Invalid gap value for " + key);
+        sides << QString::number(gap);
+      }
+      general << (key == "inner" ? QStringLiteral("gaps_in=") : QStringLiteral("gaps_out=")) +
+          (sides.size() == 1 ? sides.first() :
+           QStringLiteral("{top=%1,right=%2,bottom=%3,left=%4}")
+               .arg(sides[0], sides[1], sides[2], sides[3]));
+    }
+    if (owned.contains("border"))
+      general << "border_size=" + QString::number(n("border", 0, 6));
+    if (!general.isEmpty())
+      sections << "general={" + general.join(",") + "}";
+    QStringList decoration;
+    if (owned.contains("corners"))
+      decoration << "rounding=" + QString::number(n("corners", 0, 32));
+    if (owned.contains("roundingPower")) {
+      const double power = window.value("roundingPower").toDouble();
+      if (!(power >= 1 && power <= 10))
+        return fail("Invalid rounding power");
+      decoration << "rounding_power=" + QString::number(power);
+    }
+    if (!decoration.isEmpty())
+      sections << "decoration={" + decoration.join(",") + "}";
+    QString lua = "-- Managed by Rice Studio\n";
+    if (!sections.isEmpty())
+      lua += "hl.config({" + sections.join(",") + "})\n";
     if (window.value("bar.effect") == "glassy" && window.value("bar.background-alpha").toInt() > 35) {
       if (window.value("blur.mode", "System") == "System")
         lua += "hl.config({decoration={blur={enabled=true}}})\n";
@@ -400,11 +617,52 @@ end
                            QJsonDocument::fromVariant(data).toJson());
   if (!error.isEmpty())
     return fail(error);
+  const auto changed = previewConflicts();
+  if (!changed.isEmpty())
+    return fail("Changed externally · " + changed.join(", "));
+  for (const auto &target : targets) {
+    Snapshot current;
+    if (!inspect(target.path, current) ||
+        !(current == Snapshot{target.existed, target.previous}))
+      return fail("Changed while preparing preview · " + target.path);
+  }
+  // Persist the whole batch before the first rename, including files
+  // touched by earlier edits but absent from this particular update.
+  const auto encode = [](const Snapshot &snapshot) {
+    return snapshot.exists ? QJsonValue(QString::fromLatin1(snapshot.bytes.toBase64()))
+                           : QJsonValue(QJsonValue::Null);
+  };
+  QJsonObject files;
+  for (auto it = tracked.cbegin(); it != tracked.cend(); ++it)
+    files[it.key().mid(base.size() + 1)] = QJsonArray{
+        encode(it->original), encode(it->written), encode(it->written)};
+  for (const auto &target : targets) {
+    const Snapshot previous{target.existed, target.previous};
+    const Snapshot original = tracked.contains(target.path)
+                                  ? tracked.value(target.path).original : previous;
+    files[target.path.mid(base.size() + 1)] = QJsonArray{
+        encode(original), encode(previous), encode({true, target.contents})};
+  }
+  const QJsonObject record{{"version", 1}, {"files", files},
+                           {"draft", QJsonObject::fromVariantMap(data)}};
+  const auto journalError = save(journal(), QJsonDocument(record).toJson());
+  if (!journalError.isEmpty())
+    return fail(journalError);
+  if (!window.isEmpty() && base == QDir::homePath() + "/.config") {
+    const auto markerError = save(reloadMarker(), "pending");
+    if (!markerError.isEmpty())
+      return fail(markerError);
+  }
   for (size_t i = 0; i < targets.size(); ++i) {
     auto &target = targets[i];
-    if (target.staged->commit())
+    Snapshot current;
+    const bool unchanged = inspect(target.path, current) &&
+                           current == Snapshot{target.existed, target.previous};
+    if (unchanged && target.staged->commit())
       continue;
-    QString message = target.path + " · " + target.staged->errorString();
+    QString message = target.path + " · " +
+                      (unchanged ? target.staged->errorString()
+                                 : "Changed while committing preview");
     while (i > 0) {
       const auto &previous = targets[--i];
       QFile currentFile(previous.path);
@@ -421,41 +679,147 @@ end
     return fail(message);
   }
   desktopStatus.remove("Desktop");
-  for (const auto &target : targets)
+  for (const auto &target : targets) {
+    if (!tracked.contains(target.path))
+      tracked[target.path].original = {target.existed, target.previous};
+    tracked[target.path].written = {true, target.contents};
     desktopStatus[target.label] = "Written · unconfirmed";
-  emit desktopStatusChanged();
-  if (!window.isEmpty() && base == QDir::homePath() + "/.config") {
-    auto *reload = new QProcess(this);
-    const auto revision = ++desktopRevision;
-    const auto finish = [this, reload, revision](bool ok) {
-      if (reload->property("reported").toBool())
-        return;
-      reload->setProperty("reported", true);
-      if (revision == desktopRevision) {
-        desktopStatus["Hyprland"] =
-            ok ? "Reload accepted" : "Written · reload failed";
-        emit desktopStatusChanged();
-      }
-      reload->deleteLater();
-    };
-    connect(reload, &QProcess::finished, this,
-            [finish](int code, QProcess::ExitStatus status) {
-              finish(code == 0 && status == QProcess::NormalExit);
-            });
-    connect(reload, &QProcess::errorOccurred, this,
-            [finish](QProcess::ProcessError error) {
-              if (error == QProcess::FailedToStart)
-                finish(false);
-            });
-    QTimer::singleShot(2500, reload, [reload] {
-      if (reload->state() != QProcess::NotRunning)
-        reload->kill();
-    });
-    // Visual overrides never change outputs. Preserve the live monitor layout
-    // and fractional scale, even if another tool has different saved rules.
-    reload->start("hyprctl", {"reload", "config-only"});
   }
+  emit desktopStatusChanged();
+  if (!window.isEmpty() && base == QDir::homePath() + "/.config")
+    reloadHyprland();
   return {};
+}
+
+static const QMap<QString, QString> geometryOptions{
+    {"inner", "general:gaps_in"}, {"outer", "general:gaps_out"},
+    {"border", "general:border_size"}, {"corners", "decoration:rounding"},
+    {"roundingPower", "decoration:rounding_power"}};
+
+QStringList Backend::geometryOwnership() const {
+  const auto stored = read("saved");
+  if (stored.contains("_ownedGeometry"))
+    return stored.value("_ownedGeometry").toStringList();
+  // Old profiles saved every field. Only migrate assignments actually
+  // present in the managed file, never infer ownership from defaults.
+  QFile file(base + "/hypr/rice-studio.lua");
+  if (!file.open(QIODevice::ReadOnly))
+    return {};
+  const QString lua = QString::fromUtf8(file.readAll());
+  QStringList result;
+  for (auto it = geometryOptions.cbegin(); it != geometryOptions.cend(); ++it) {
+    const auto key = it.value().section(':', 1);
+    if (stored.contains(it.key()) &&
+        QRegularExpression("\\b" + key + "\\s*=").match(lua).hasMatch())
+      result << it.key();
+  }
+  return result;
+}
+
+void Backend::refreshGeometry() {
+  if (base != QDir::homePath() + "/.config" ||
+      qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE") ||
+      qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT"))
+    return;
+  const auto revision = ++geometryRevision;
+  struct Batch { QVariantMap values; qsizetype remaining = geometryOptions.size(); };
+  auto batch = std::make_shared<Batch>();
+  for (auto it = geometryOptions.cbegin(); it != geometryOptions.cend(); ++it) {
+    auto *query = new QProcess(this);
+    const auto finish = [this, query, batch, revision, key = it.key()](bool ok) {
+      if (query->property("reported").toBool())
+        return;
+      query->setProperty("reported", true);
+      query->deleteLater();
+      if (revision != geometryRevision)
+        return;
+      if (ok) {
+        const auto json = QJsonDocument::fromJson(query->readAllStandardOutput()).object();
+        if (key == "roundingPower") {
+          const double power = json["float"].toDouble();
+          if (power >= 1 && power <= 10)
+            batch->values[key] = power;
+        } else if (json["int"].toInt(-1) >= 0) {
+          batch->values[key] = json["int"].toInt();
+        } else if (key == "inner" || key == "outer") {
+          const auto css = json["css"].toString(json["custom"].toString());
+          auto sides = css.split(QRegularExpression("[,\\s]+"), Qt::SkipEmptyParts);
+          if (!sides.isEmpty() && sides.size() <= 4) {
+            bool valid = true;
+            for (auto &side : sides) {
+              bool parsed;
+              const int gap = side.toInt(&parsed);
+              valid &= parsed && gap >= 0;
+              side = QString::number(gap);
+            }
+            // Expand CSS shorthand in top, right, bottom, left order.
+            if (sides.size() == 2)
+              sides << sides.first();
+            if (sides.size() == 3)
+              sides << sides[1];
+            if (valid)
+              batch->values[key] = sides.count(sides.first()) == sides.size()
+                  ? QVariant(sides.first().toInt()) : QVariant(sides.join(' '));
+          }
+        }
+      }
+      if (--batch->remaining == 0)
+        emit geometryRead(batch->values);
+    };
+    connect(query, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+      finish(code == 0 && status == QProcess::NormalExit);
+    });
+    connect(query, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+      if (error == QProcess::FailedToStart)
+        finish(false);
+    });
+    QTimer::singleShot(750, query, &QProcess::kill);
+    query->start("hyprctl", {"-j", "getoption", it.value()});
+  }
+}
+
+void Backend::retryReload() {
+  if (desktopStatus.value("Hyprland") == "Written · reload failed")
+    reloadHyprland();
+}
+
+void Backend::reloadHyprland() {
+  ++geometryRevision;
+  desktopStatus["Hyprland"] = "Reloading";
+  emit desktopStatusChanged();
+  auto *reload = new QProcess(this);
+  const auto revision = ++desktopRevision;
+  const auto finish = [this, reload, revision](bool ok) {
+    if (reload->property("reported").toBool())
+      return;
+    reload->setProperty("reported", true);
+    if (revision == desktopRevision) {
+      if (ok) {
+        QFile::remove(reloadMarker());
+        refreshGeometry();
+      }
+      desktopStatus["Hyprland"] =
+          ok ? "Reload accepted" : "Written · reload failed";
+      emit desktopStatusChanged();
+    }
+    reload->deleteLater();
+  };
+  connect(reload, &QProcess::finished, this,
+          [finish](int code, QProcess::ExitStatus status) {
+            finish(code == 0 && status == QProcess::NormalExit);
+          });
+  connect(reload, &QProcess::errorOccurred, this,
+          [finish](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+              finish(false);
+          });
+  QTimer::singleShot(2500, reload, [reload] {
+    if (reload->state() != QProcess::NotRunning)
+      reload->kill();
+  });
+  // Visual overrides never change outputs. Preserve the live monitor layout
+  // and fractional scale, even if another tool has different saved rules.
+  reload->start("hyprctl", {"reload", "config-only"});
 }
 
 static QByteArray contents(const QString &path) {
@@ -494,6 +858,10 @@ QVariantMap Backend::themeInfo(QString slug, bool active) const {
                      {"light", palette.light},
                      {"custom", !record.isEmpty()}};
   if (active) {
+    const auto pending = QJsonDocument::fromJson(
+        contents(base + "/ricestudio/preview.json")).object();
+    if (pending["slug"].toString() == slug && !pending["draft"].toObject().isEmpty())
+      result["interruptedDraft"] = pending["draft"].toObject().toVariantMap();
     result["generation"] =
         QString::fromUtf8(contents(current + "/theme.generation").trimmed());
     const auto written = record["written"].toObject()["colors.toml"].toString();

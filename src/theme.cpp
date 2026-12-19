@@ -84,8 +84,10 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, 
                                     : QString();
     connect(&m_events, &QLocalSocket::readyRead, this, [this] {
         while (m_events.canReadLine())
-            if (m_events.readLine().startsWith("configreloaded>>"))
+            if (m_events.readLine().startsWith("configreloaded>>")) {
                 refreshRounding();
+                emit configReloaded();
+            }
     });
     // Asked again on every connection, since a reload may have come between.
     connect(&m_events, &QLocalSocket::connected, this, [this] {

@@ -43,6 +43,7 @@ public:
 
 signals:
     void changed();
+    void configReloaded();
 
 private:
     QColor color(const QString &key) const;

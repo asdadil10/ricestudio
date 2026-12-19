@@ -11,6 +11,12 @@ Item {
     readonly property real detailScale: thumbnail ? 0.46 : 1
     readonly property real travelOffset: values.distance * (thumbnail ? 0.46 : 2)
 
+    function sides(gap) {
+        return typeof gap === "string" ? gap.split(" ").map(Number) : [gap, gap, gap, gap];
+    }
+    readonly property var outside: sides(values.outer)
+    readonly property var inside: sides(values.inner)
+
     function reset() {
         animation.stop();
         pair.opacity = 1;
@@ -27,26 +33,65 @@ Item {
     Item {
         id: pair
         anchors.centerIn: parent
-        anchors.verticalCenterOffset: preview.thumbnail && preview.motion ? -7 : 0
-        width: Math.max(1, parent.width - preview.values.outer * 2 * preview.detailScale)
+        anchors.horizontalCenterOffset: (preview.outside[3] - preview.outside[1]) * preview.detailScale / 2
+        anchors.verticalCenterOffset: (preview.thumbnail && preview.motion ? -7 : 0)
+            + (preview.outside[0] - preview.outside[2]) * preview.detailScale / 4
+        width: Math.max(1, parent.width - (preview.outside[1] + preview.outside[3]) * preview.detailScale)
         height: Math.max(1, parent.height - (preview.thumbnail && preview.motion ? 14 : 0)
-                         - preview.values.outer * preview.detailScale)
+                         - (preview.outside[0] + preview.outside[2]) / 2 * preview.detailScale)
         transform: Translate { id: slide }
         Row {
             anchors.fill: parent
-            spacing: Math.min(width / 4, preview.values.inner * 2 * preview.detailScale)
+            spacing: Math.min(width / 4, (preview.inside[1] + preview.inside[3]) * preview.detailScale)
             Repeater {
                 model: 2
-                Rectangle {
+                Item {
+                    id: pane
                     required property int index
                     width: (pair.width - parent.spacing) * (index === 0 ? 0.6 : 0.4)
                     height: pair.height
-                    radius: preview.values.corners * preview.detailScale
-                    color: preview.values["bar.background"]
-                    border.width: preview.values.border ? Math.max(1, preview.values.border * preview.detailScale) : 0
-                    border.color: index
-                        ? (preview.values.edgeColor === "Theme" ? preview.outline : preview.values.edgeColor)
-                        : (preview.values.focusColor === "Theme" ? preview.accent : preview.values.focusColor)
+                    Canvas {
+                        anchors.fill: parent
+                        readonly property real radius: preview.values.corners * preview.detailScale
+                        readonly property real power: preview.values.roundingPower ?? 2
+                        readonly property color surface: preview.values["bar.background"]
+                        readonly property real stroke: preview.values.border ? Math.max(1, preview.values.border * preview.detailScale) : 0
+                        readonly property color edge: pane.index
+                            ? (preview.values.edgeColor === "Theme" ? preview.outline : preview.values.edgeColor)
+                            : (preview.values.focusColor === "Theme" ? preview.accent : preview.values.focusColor)
+                        onRadiusChanged: requestPaint()
+                        onPowerChanged: requestPaint()
+                        onSurfaceChanged: requestPaint()
+                        onStrokeChanged: requestPaint()
+                        onEdgeChanged: requestPaint()
+                        onPaint: {
+                            const ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            const inset = stroke / 2;
+                            const r = Math.max(0, Math.min(width / 2, height / 2, radius) - inset);
+                            // Sample each quarter of a superellipse, clockwise from the top.
+                            const exponent = 2 / Math.max(1, power);
+                            ctx.beginPath();
+                            for (let corner = 0; corner < 4; ++corner) {
+                                const cx = corner < 2 ? width - inset - r : inset + r;
+                                const cy = corner === 0 || corner === 3 ? inset + r : height - inset - r;
+                                for (let i = 0; i <= 16; ++i) {
+                                    const angle = (corner - 1 + i / 16) * Math.PI / 2;
+                                    const x = Math.cos(angle), y = Math.sin(angle);
+                                    const curve = v => Math.abs(v) < 1e-8 ? 0 : Math.sign(v) * Math.pow(Math.abs(v), exponent);
+                                    ctx.lineTo(cx + r * curve(x), cy + r * curve(y));
+                                }
+                            }
+                            ctx.closePath();
+                            ctx.fillStyle = surface;
+                            ctx.fill();
+                            if (stroke) {
+                                ctx.strokeStyle = edge;
+                                ctx.lineWidth = stroke;
+                                ctx.stroke();
+                            }
+                        }
+                    }
                     Text {
                         anchors.left: parent.left
                         anchors.top: parent.top

@@ -59,22 +59,84 @@ ApplicationWindow {
     function openGallery() {
         if (!supportsVariations)
             return;
-        if (page === 4 && !exploring) {
-            schemes.palettes = false;
-            schemes.open();
-        }
-        else
-            gallery = !gallery;
+        presetFilter = 0;
+        gallery = !gallery;
     }
+    property int presetFilter: 0
+    onPresetFilterChanged: previewTile = null
 
     function restore(base, data) {
         const merged = Object.assign({}, base, Cat.supported(data));
         const legacy = Object.keys(data).length > 0 && !("baseSurface" in data);
         return Object.assign(merged, Palette.migrate(legacy ? data : merged), Variations.read(Object.assign({}, base, data), Cat.fields));
     }
+    readonly property var geometryKeys: ["inner", "outer", "border", "corners", "roundingPower"]
+    readonly property var appliedGeometry: overrides(applied)
+    property var inheritedGeometry: ({})
+    property string geometryStatus: ""
+    function overrides(values) {
+        return geometryKeys.filter(k => values["_custom_" + k]);
+    }
+    function fieldChanged(key) {
+        return cfg[key] !== saved[key] || cfg["_custom_" + key] !== saved["_custom_" + key];
+    }
+    function useSystem(key) {
+        edit({[key]:inheritedGeometry[key] ?? saved[key], ["_custom_" + key]:false});
+    }
+    readonly property bool pendingSystemValue: appliedGeometry.some(key => !cfg["_custom_" + key])
+    function desktopProfile(values) {
+        const result = Palette.shape(values);
+        result._ownedGeometry = overrides(values);
+        for (const key of geometryKeys)
+            delete result["_custom_" + key];
+        return result;
+    }
+    function observeGeometry(values) {
+        if (!ready || conflictPaths || backend.recoveryError())
+            return;
+        const baseline = {}, draft = {}, mismatches = [], missing = [];
+        for (const key of geometryKeys) {
+            if (!(key in values)) {
+                missing.push(key);
+                continue;
+            }
+            if (appliedGeometry.includes(key)) {
+                if (applied[key] !== values[key])
+                    mismatches.push(key + " " + applied[key] + " → " + values[key]);
+                continue;
+            }
+            baseline[key] = values[key];
+            if (!cfg["_custom_" + key])
+                draft[key] = values[key];
+        }
+        geometryStatus = mismatches.length ? qsTr("Desktop differs from requested settings · %1").arg(mismatches.join(", "))
+            : missing.length ? qsTr("Could not verify desktop settings · %1").arg(missing.join(", ")) : "";
+        inheritedGeometry = Object.assign({}, inheritedGeometry, baseline);
+        const update = snapshot => {
+            const next = Object.assign({}, snapshot);
+            for (const key in baseline)
+                if (!snapshot["_custom_" + key])
+                    next[key] = baseline[key];
+            return next;
+        };
+        const previousNotice = notice;
+        history = history.map(update);
+        future = future.map(update);
+        applied = Object.assign({}, applied, baseline);
+        const inheritedSaved = {};
+        for (const key in baseline)
+            if (!saved["_custom_" + key])
+                inheritedSaved[key] = baseline[key];
+        saved = Object.assign({}, saved, inheritedSaved);
+        cfg = Object.assign({}, cfg, draft);
+        notice = previousNotice;
+    }
     function initialSaved() {
         const stored = backend.read("saved");
         const settings = restore(Cat.defaults(), stored);
+        const owned = backend.geometryOwnership();
+        for (const key of geometryKeys)
+            settings["_custom_" + key] = owned.includes(key);
         const current = backend.currentBar();
         // Read actual shell settings on launch. Hidden widgets belong to
         // Rice Studio and are carried in the profile instead of shell.json.
@@ -184,8 +246,11 @@ ApplicationWindow {
     readonly property var shown: comparing ? (stagedCandidate ? cfg : saved)
         : previewTile ? previewTile.sample : stagedCandidate
         ? Object.assign({}, cfg, page === 4 ? derive(stagedCandidate) : stagedCandidate) : cfg
-    readonly property var changedFields: Cat.fields.filter(f =>
-        (f.page === 4 || f.options !== "color") && cfg[f.key] !== saved[f.key])
+    readonly property var changedFields: {
+        Cat.setup();
+        return Cat.fields.filter(f =>
+            (f.page === 4 || f.options !== "color") && fieldChanged(f.key));
+    }
     property var preferences: backend.read("preferences")
     function setPins(next) {
         if (saving)
@@ -198,8 +263,32 @@ ApplicationWindow {
     function togglePin(key) {
         setPins(pins.includes(key) ? pins.filter(k => k !== key) : pins.concat([key]));
     }
+    readonly property var tabChanges: changedFields.filter(field => field.page === page)
+    readonly property bool reloadFailed: backend.desktopStatus.Hyprland === "Written · reload failed"
+    readonly property bool reloading: backend.desktopStatus.Hyprland === "Reloading"
+    function restoreChanges(fields) {
+        if (saving || !fields.length || !checkPreview())
+            return;
+        endDrag(false);
+        clearCandidate();
+        const patch = {};
+        for (const field of fields) {
+            patch[field.key] = saved[field.key];
+            if (geometryKeys.includes(field.key))
+                patch["_custom_" + field.key] = saved["_custom_" + field.key];
+        }
+        if (fields.some(field => field.page === 4)) {
+            for (const key of Palette.outputKeys)
+                patch[key] = saved[key];
+        }
+        edit(patch);
+        if (page === Cat.widgetsPage && !selectedWidget)
+            selectZone(widgetZone);
+    }
     function resetField(field) {
         const values = {[field.key]:saved[field.key]};
+        if (geometryKeys.includes(field.key))
+            values["_custom_" + field.key] = saved["_custom_" + field.key];
         edit(field.page === 4 ? derive(values) : values);
     }
     function explore() {
@@ -213,6 +302,11 @@ ApplicationWindow {
     }
     function styleValues(i) {
         const values = Cat.style(page, i);
+        if (page === 2) {
+            for (const key of geometryKeys)
+                if (i === 0 || (i === 1 && key === "border"))
+                    values[key] = inheritedGeometry[key] ?? saved[key];
+        }
         if (page === 1 && ["left","right"].includes(cfg["bar.position"])) {
             values["bar.size-vertical"] = values["bar.size-horizontal"];
             delete values["bar.size-horizontal"];
@@ -221,15 +315,10 @@ ApplicationWindow {
     }
     function chooseTile(index) {
         previewTile = null;
-        if (exploring) {
-            keyboardCompare = false;
-            candidateIndex = index;
-            if (page === 3)
-                replay();
-        } else {
-            edit(styleValues(index));
-            gallery = false;
-        }
+        keyboardCompare = false;
+        candidateIndex = index;
+        if (page === 3)
+            replay();
     }
     function keepCandidate() {
         if (!stagedCandidate || saving)
@@ -319,7 +408,6 @@ ApplicationWindow {
     function loadComponent(entry) {
         edit(componentValues(entry));
         gallery = false;
-        componentLibrary.close();
     }
     function replayPreview() {
         if (page === 3 && previewTile) windowSpecimen.replay();
@@ -384,16 +472,13 @@ ApplicationWindow {
     property var history: []
     property var future: []
     property string error: ""
-    property bool live: true
+    property bool live: false
     property var applied: ({})
     readonly property var group: {
         Cat.setup();
         return Cat.fields.filter(f => f.page === win.page && (f.page === 4 || f.options !== "color"));
     }
-    readonly property bool dirty: {
-        Cat.setup();
-        return changedFields.length > 0;
-    }
+    readonly property bool dirty: changedFields.length > 0
     readonly property var styles: [["Transit", "Outline", "Roman", "Orbit"], ["Standard", "Slim", "Tall", "Compact"], ["Balanced", "Flush", "Soft", "Bare"], ["Glide", "Fast", "Lift", "Cut"], [], [], [], []][page]
     function geometry(values) {
         const result = Palette.shape(values);
@@ -405,13 +490,72 @@ ApplicationWindow {
         return values["bar.effect"] === "glassy" && values["bar.background-alpha"] > 35;
     }
 
+    property string conflictPaths: ""
+    function checkPreview() {
+        if (conflictPaths) {
+            conflictDialog.open();
+            return false;
+        }
+        conflictPaths = backend.previewConflicts().join("\n");
+        if (!conflictPaths)
+            return true;
+        pending.stop();
+        tint.stop();
+        quitAfterSave = false;
+        conflictDialog.open();
+        return false;
+    }
+    function reviewPreview() {
+        conflictPaths = "";
+        if (checkPreview()) {
+            error = "";
+            if (live) {
+                apply();
+                refreshPalette();
+            }
+        }
+    }
+    StudioDialog {
+        id: conflictDialog
+        objectName: "preview-conflict"
+        width: Math.min(540, win.width - 60)
+        title: qsTr("Desktop files changed externally")
+        standardButtons: backend.recoveryError() ? Dialog.Cancel : Dialog.Cancel | Dialog.RestoreDefaults
+        onAboutToShow: {
+            if (!backend.recoveryError())
+                standardButton(Dialog.RestoreDefaults).text = qsTr("Back up and restore all");
+        }
+        contentItem: Label {
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            text: backend.recoveryError() || (win.error ? win.error + "\n\n" : "") + win.conflictPaths + "\n\n" + qsTr("Cancel keeps your draft and pauses desktop updates. Restore backs up changed files, restores the pre-preview files and discards edits across all tabs.")
+        }
+        onReset: {
+            close();
+            win.error = backend.restorePreview();
+            if (win.error) {
+                win.conflictPaths = "";
+                win.checkPreview();
+                return;
+            }
+            win.conflictPaths = "";
+            win.edit(Object.assign({}, win.saved, {_pins:win.cfg._pins}));
+            pending.stop();
+            tint.stop();
+            win.applied = Object.assign({}, win.cfg);
+            win.refreshPalette();
+        }
+    }
     function apply(force = false) {
         if (saving) {
             geometryPending = true;
             return;
         }
+        if (!checkPreview())
+            return;
         geometryPending = false;
-        let shell = {}, windows = false;
+        let shell = {}, windows = geometryKeys.some(k =>
+            cfg["_custom_" + k] !== applied["_custom_" + k]);
         for (let f of Cat.fields)
             if (f.options !== "color" && (force || applied[f.key] !== cfg[f.key])) {
                 if (f.page === 2 || f.page === 3 || f.page === Cat.effectsPage)
@@ -430,17 +574,27 @@ ApplicationWindow {
         }
         if ("bar.layout" in shell)
             shell["bar.expected-layout"] = applied["bar.layout"];
-        error = backend.preview(Palette.shape(cfg), shell, windows ? cfg : {});
-        if (!error)
+        const snapshot = desktopProfile(cfg);
+        error = backend.preview(snapshot, shell, windows ? Object.assign({}, cfg, {_ownedGeometry:snapshot._ownedGeometry}) : {});
+        if (!error) {
             applied = Object.assign({}, cfg);
+            if (!dirty)
+                backend.finishPreview();
+        } else
+            checkPreview();
     }
-    
+
     function edit(values) {
         previewTile = null;
         keyboardCompare = false;
         if (saving)
             return;
         let next = Object.assign({}, cfg, values);
+        for (const key of geometryKeys) {
+            const flag = "_custom_" + key;
+            if (key in values && !(flag in values) && values[key] !== cfg[key])
+                next[flag] = saved[flag] || values[key] !== saved[key];
+        }
         if (("bar.effect" in values || "bar.background-alpha" in values)
                 && next["bar.effect"] === "glassy" && next["bar.background-alpha"] > 60
                 && !pins.includes("bar.background-alpha"))
@@ -513,7 +667,7 @@ ApplicationWindow {
         if (problem)
             error = problem;
     }
-    function importTheme(info, keepDraft) {
+    function importTheme(info, keepDraft, interruptedDraft = null) {
         if (!info.slug)
             return;
         ready = false;
@@ -531,7 +685,7 @@ ApplicationWindow {
         cfg = Object.assign({}, cfg, colors);
         applied = Object.assign({}, applied, colors);
         if (keepDraft) {
-            const draft = backend.read("drafts")[info.slug];
+            const draft = interruptedDraft ?? backend.read("drafts")[info.slug];
             if (draft) {
                 cfg = Object.assign({}, cfg, derive(Palette.migrate(draft)));
                 notice = "Unsaved palette restored in the editor. Edit or save to apply it.";
@@ -577,6 +731,8 @@ ApplicationWindow {
         }
     }
     function refreshPalette() {
+        if (conflictPaths)
+            return;
         if (saving) {
             refreshPending = true;
             return;
@@ -589,8 +745,11 @@ ApplicationWindow {
         }
     }
     function finishSave(snapshot) {
-        error = backend.write("saved", Palette.shape(snapshot));
+        if (!checkPreview())
+            return;
+        error = backend.write("saved", desktopProfile(snapshot));
         if (!error) {
+            backend.finishPreview();
             saved = snapshot;
             rememberDraft();
         }
@@ -604,11 +763,13 @@ ApplicationWindow {
                 savePending = true;
             return;
         }
+        if (!checkPreview())
+            return;
         quitAfterSave = closeAfter;
         pending.stop();
         tint.stop();
         apply();
-        if (error)
+        if (error || conflictPaths)
             return;
         if (paletteChanged)
             request("save");
@@ -625,9 +786,11 @@ ApplicationWindow {
     Connections {
         target: theme
         function onChanged() { win.syncExternal(); }
+        function onConfigReloaded() { backend.refreshGeometry(); }
     }
     Connections {
         target: backend
+        function onGeometryRead(values) { win.observeGeometry(values); }
         function onWorkshopFinished(response) {
             if (!response.current || response.themeSlug !== win.activeSlug) return;
             const media = response.current;
@@ -662,7 +825,9 @@ ApplicationWindow {
                     delete drafts[win.activeSlug];
                     backend.write("drafts",drafts);
                 }
-                win.importTheme(info, kind !== "reset");
+                const draft = kind === "recover" && info.slug === win.activeSlug
+                    ? win.activeInfo.interruptedDraft : null;
+                win.importTheme(info, kind !== "reset", draft);
             } else if (info.slug && info.slug !== win.activeSlug) {
                 win.syncExternal();
             } else {
@@ -671,7 +836,8 @@ ApplicationWindow {
                 if (kind === "save") {
                     win.activeInfo = info;
                     win.finishSave(snapshot);
-                    win.notice = "Theme saved.";
+                    win.notice = win.error || win.conflictPaths
+                        ? qsTr("Theme saved. Other changes still need review.") : "Theme saved.";
                 } else {
                     // Ignore our own watcher event without replacing the saved palette.
                     win.activeInfo = Object.assign({},win.activeInfo,{generation:info.generation,observed:info.colors});
@@ -706,13 +872,13 @@ ApplicationWindow {
                 lastPalette = nextPalette;
                 tint.stop();
                 refreshPending = false;
-                if (live && !picker.restoring) {
+                if (live && !conflictPaths && !picker.restoring) {
                     tint.interval = picker.editing ? 1500 : 500;
                     tint.restart();
                 }
             }
         }
-        if (live && ready && !Cat.matches(geometry(cfg), geometry(applied)))
+        if (live && !conflictPaths && ready && !Cat.matches(geometry(cfg), geometry(applied)))
             pending.restart();
         if (ready && page === 3)
             windowSpecimen.replay();
@@ -727,6 +893,21 @@ ApplicationWindow {
         applied = Object.assign({}, cfg);
         ready = true;
         importTheme(backend.currentTheme(),true);
+        backend.refreshGeometry();
+        const draft = backend.recoveredDraft();
+        if (Object.keys(draft).length) {
+            applied = Object.assign({}, saved);
+            const recovered = Cat.supported(draft);
+            for (const key of geometryKeys)
+                recovered["_custom_" + key] = draft._ownedGeometry?.includes(key) ??
+                    (saved["_custom_" + key] || (key in recovered && recovered[key] !== saved[key]));
+            cfg = Object.assign({}, cfg, recovered);
+            notice = qsTr("Interrupted preview recovered in the editor. Desktop preview is off.");
+        }
+        if (backend.recoveryError())
+            error = backend.recoveryError();
+        if (Object.keys(draft).length || error)
+            Qt.callLater(() => win.checkPreview());
         if (backend.recoveryNeeded())
             request("recover");
     }
@@ -736,7 +917,6 @@ ApplicationWindow {
         gallery = false;
         controls.positionViewAtBeginning();
         variationSettings.close();
-        componentLibrary.close();
         savePreset.close();
         windowSpecimen.reset();
         if (page === Cat.widgetsPage && !selectedWidget)
@@ -768,17 +948,26 @@ ApplicationWindow {
     }
     StudioDialog {
         id: ask
-        title: qsTr("Save this look before closing?")
+        objectName: "close-all-dialog"
+        title: qsTr("Apply changes across all tabs before closing?")
+        onAboutToShow: {
+            standardButton(Dialog.Save).text = qsTr("Apply all");
+            standardButton(Dialog.Discard).text = qsTr("Discard all");
+        }
         standardButtons: Dialog.Save | Dialog.Discard | Dialog.Cancel
         onAccepted: {
             win.save(true);
         }
         onDiscarded: {
+            if (!win.checkPreview())
+                return;
             win.cfg = Object.assign({},win.saved,{_pins:win.cfg._pins});
             pending.stop();
             win.apply();
             tint.stop();
             win.rememberDraft();
+            if (win.conflictPaths)
+                return;
             if (!win.error && (win.previewed || backend.recoveryNeeded())) {
                 win.quitAfterSave = true;
                 win.request("revert");
@@ -794,8 +983,8 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+S"
-        enabled: win.page !== Cat.workshopPage && !picker.visible
-        onActivated: win.save()
+        enabled: win.page !== Cat.workshopPage && !picker.visible && !savePreset.visible && !profile.visible
+        onActivated: win.reloadFailed && !win.dirty ? backend.retryReload() : win.save()
     }
     Shortcut {
         sequence: "Ctrl+Z"
@@ -917,7 +1106,7 @@ ApplicationWindow {
         title: "Keyboard"
         standardButtons: Dialog.Ok
         Label {
-            text: "Workshop    Ctrl + 1–5 cards, Ctrl + B brief, Esc back\nCtrl + J    Component variations\nArrows    Preview presets and variations\nEnter    Choose the highlighted option\nC    Toggle compare\nCtrl + P    Color schemes\nCtrl + G    Gallery\nCtrl + L    Saved looks\nSpace    Preview next state\nCtrl + ↑ / ↓    Change component\nCtrl + Z    Undo\nCtrl + Shift + Z    Redo\nCtrl + S    Save\nCtrl + Q    Close"
+            text: "Workshop    Ctrl + 1–5 cards, Ctrl + B brief, Esc back\nCtrl + J    Component variations\nArrows    Preview presets and variations\nEnter    Choose the highlighted option\nC    Toggle compare\nCtrl + P    Color schemes\nCtrl + G    All presets\nCtrl + L    Saved looks\nSpace    Preview next state\nCtrl + ↑ / ↓    Change component\nCtrl + Z    Undo\nCtrl + Shift + Z    Redo\nCtrl + S    Apply all\nCtrl + Q    Close"
             lineHeight: 1.6
         }
     }
@@ -926,7 +1115,7 @@ ApplicationWindow {
         objectName: "save-preset-dialog"
         focus: true
         onClosed: Qt.callLater(win.focusGrid)
-        title: "Save " + Cat.pages[win.page] + " variation"
+        title: qsTr("Save preset") + " · " + Cat.pages[win.page]
         width: 390
         onAboutToShow: componentName.clear()
         onOpened: componentName.forceActiveFocus()
@@ -936,7 +1125,7 @@ ApplicationWindow {
                 objectName: "component-name"
                 Layout.fillWidth: true
                 maximumLength: 40
-                placeholderText: "Variation name"
+                placeholderText: qsTr("Preset name")
                 onAccepted: win.saveComponent()
             }
             Label {
@@ -947,78 +1136,11 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
                 Chip { text: "Cancel"; onClicked: savePreset.close() }
                 Chip {
-                    text: "Save variation"
+                    text: qsTr("Save preset")
                     primary: true
                     enabled: !!componentName.text.trim() && !win.savedComponents.some(entry => entry.name === componentName.text.trim())
                     onClicked: win.saveComponent()
                 }
-            }
-        }
-    }
-    StudioDialog {
-        id: componentLibrary
-        focus: true
-        objectName: "component-library"
-        width: Math.min(950, win.width - 64)
-        height: Math.min(win.height - 64, 630, 145 + Math.max(1, Math.ceil(libraryGrid.count / 3)) * 124)
-        title: Cat.pages[win.page] + " variations"
-        standardButtons: Dialog.Close
-        onAboutToHide: win.previewTile = null
-        contentItem: PreviewGrid {
-            id: libraryGrid
-            clip: true
-            cellWidth: width / 3
-            cellHeight: 124
-            model: componentLibrary.visible ? win.savedComponents.concat(win.builtIns) : []
-            onCountChanged: currentIndex = count ? 0 : -1
-            ScrollBar.vertical: ScrollBar {}
-            delegate: Chip {
-                required property var modelData
-                required property int index
-                id: savedTile
-                width: libraryGrid.cellWidth - 8
-                height: libraryGrid.cellHeight - 8
-                text: modelData.name
-                chosen: GridView.isCurrentItem
-                hoverEnabled: true
-                readonly property var sample: Object.assign({}, win.cfg, win.componentValues(modelData))
-                onHoveredChanged: if (hovered) libraryGrid.preview(index)
-                objectName: modelData.builtIn === undefined ? "saved-component-" + index : "default-component-" + modelData.builtIn
-                onClicked: win.loadComponent(modelData)
-                Keys.onReturnPressed: win.loadComponent(modelData)
-                contentItem: ColumnLayout {
-                    Thumbnail {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        values: savedTile.sample
-                        playing: savedTile.chosen
-                    }
-                    RowLayout {
-                        Label {
-                            Layout.fillWidth: true
-                            text: savedTile.text
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                        }
-                        Label {
-                            visible: savedTile.modelData.builtIn !== undefined
-                            text: "Built-in"
-                            color: StudioStyle.dim
-                            font.pixelSize: 11
-                        }
-                        DeleteButton {
-                            visible: savedTile.modelData.builtIn === undefined
-                            objectName: "delete-component-" + savedTile.index
-                            itemName: savedTile.text
-                            onClicked: win.confirmPresetDelete(savedTile.text, !!savedTile.modelData.legacy)
-                        }
-                    }
-                }
-            }
-            Label {
-                anchors.centerIn: parent
-                visible: !libraryGrid.count
-                text: "Save a variation to see it here."
             }
         }
     }
@@ -1323,7 +1445,7 @@ ApplicationWindow {
         id: changes
         width: Math.min(660, win.width - 60)
         height: Math.min(440, win.height - 60)
-        title: "Changes"
+        title: qsTr("Unsaved changes")
         standardButtons: Dialog.Close
         contentItem: ListView {
             clip: true
@@ -1362,7 +1484,7 @@ ApplicationWindow {
     StudioDialog {
         id: desktopReport
         width: Math.min(570, win.width - 60)
-        title: "Desktop status"
+        title: qsTr("Desktop status")
         standardButtons: Dialog.Close
         contentItem: ColumnLayout {
             Repeater {
@@ -1375,19 +1497,23 @@ ApplicationWindow {
                 }
             }
             Label {
-                visible: !!win.details || !!win.error
+                visible: !!win.details || !!win.error || !!win.geometryStatus
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: win.error || win.details
+                text: win.error || win.geometryStatus || win.details
             }
             Chip {
-                text: win.failedAction ? "Retry theme refresh" : "Retry desktop writes"
+                visible: !!win.failedAction || !!backend.desktopStatus.Desktop || win.reloadFailed
+                text: win.failedAction ? qsTr("Retry theme refresh") : backend.desktopStatus.Desktop
+                    ? qsTr("Retry desktop writes") : qsTr("Retry reload")
                 enabled: !win.saving
                 onClicked: {
                     if (win.failedAction)
                         win.retryTheme();
-                    else
+                    else if (backend.desktopStatus.Desktop)
                         win.apply(true);
+                    else
+                        backend.retryReload();
                 }
             }
         }
@@ -1554,6 +1680,11 @@ ApplicationWindow {
                     Layout.fillHeight: true
                 }
                 Chip {
+                    text: qsTr("Desktop status")
+                    Layout.fillWidth: true
+                    onClicked: desktopReport.open()
+                }
+                Chip {
                     text: "Saved looks"
                     Layout.fillWidth: true
                     onClicked: profile.open()
@@ -1586,40 +1717,71 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Label {
                     text: Cat.pages[win.page]
+                    elide: Text.ElideRight
                     font.pixelSize: 24
                     font.bold: true
                     Layout.fillWidth: true
                 }
-                Chip {
-                    visible: win.supportsVariations
-                    text: win.gallery ? "Back" : win.page === 4 ? "Browse" : "Gallery"
-                    chosen: win.gallery
-                    onClicked: {
-                        schemes.palettes = false;
-                        win.openGallery();
+                Repeater {
+                    model: [qsTr("Undo"), qsTr("Redo")]
+                    Chip {
+                        required property int index
+                        required property string modelData
+                        text: index ? "↷" : "↶"
+                        Accessible.name: modelData
+                        ToolTip.visible: hovered || visualFocus
+                        ToolTip.text: modelData + (index ? " (Ctrl+Shift+Z)" : " (Ctrl+Z)")
+                        horizontalPadding: 8
+                        contentItem: Label {
+                            text: parent.text
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            font.pixelSize: 22
+                        }
+                        enabled: !win.saving && (index ? win.future : win.history).length > 0
+                        onClicked: win.undo(index === 1)
                     }
                 }
                 Chip {
-                    text: "Undo"
-                    enabled: !win.saving && win.history.length > 0
-                    onClicked: win.undo(false)
-                }
-                Chip {
-                    text: "Redo"
-                    enabled: !win.saving && win.future.length > 0
-                    onClicked: win.undo(true)
-                }
-                Chip {
-                    text: "Revert"
-                    enabled: win.dirty && !win.saving
-                    onClicked: win.edit(Object.assign({},win.saved,{_pins:win.cfg._pins}))
-                }
-                Chip {
-                    text: "Save"
-                    primary: true
+                    objectName: "change-summary"
+                    text: win.dirty ? qsTr("%n unsaved changes", "", win.changedFields.length)
+                        : win.reloadFailed ? qsTr("Reload failed") : qsTr("Saved")
                     chosen: win.dirty
-                    enabled: (!win.saving || win.action === "preview") && win.dirty && !win.savePending
-                    onClicked: win.save()
+                    onClicked: win.dirty ? changes.open() : desktopReport.open()
+                }
+                Chip {
+                    objectName: "discard-all"
+                    text: qsTr("Discard all")
+                    enabled: win.dirty && !win.saving
+                    ToolTip.visible: hovered || visualFocus
+                    ToolTip.text: qsTr("Restore saved settings across all tabs")
+                    onClicked: win.restoreChanges(win.changedFields)
+                }
+                Chip {
+                    objectName: "apply-all"
+                    readonly property bool retry: win.reloadFailed && !win.dirty
+                    text: retry ? qsTr("Retry reload") : qsTr("Apply all")
+                    primary: true
+                    enabled: (!win.saving || win.action === "preview") && (win.dirty || retry) && !win.savePending
+                    onClicked: retry ? backend.retryReload() : win.save()
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                visible: win.pendingSystemValue || !!win.geometryStatus || !!win.conflictPaths || !!win.error || win.reloadFailed || !!win.saving || !!win.notice || win.reloading
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    color: win.conflictPaths || win.error || win.reloadFailed ? theme.colors.red : StudioStyle.dim
+                    text: win.conflictPaths ? qsTr("External changes detected. Desktop updates paused.") : win.error || (win.reloadFailed ? qsTr("Settings written. Hyprland reload failed.")
+                        : win.saving ? qsTr("Refreshing theme…") : win.reloading ? qsTr("Reloading Hyprland…")
+                        : win.pendingSystemValue ? qsTr("Preview or apply to read the system value.")
+                        : win.notice || win.geometryStatus)
+                }
+                Chip {
+                    objectName: "review-preview"
+                    text: win.conflictPaths ? qsTr("Review changes") : win.saving ? qsTr("Cancel refresh") : qsTr("Details")
+                    onClicked: win.conflictPaths ? win.reviewPreview() : win.saving ? backend.cancelTheme() : desktopReport.open()
                 }
             }
             Rectangle {
@@ -1630,6 +1792,35 @@ ApplicationWindow {
                 clip: true
                 color: win.page === 0 ? win.shown["bar.background"] : StudioStyle.panel
                 border.color: StudioStyle.line
+                SchemeSwitch {
+                    objectName: "live-desktop"
+                    enabled: !win.saving
+                    id: liveControl
+                    z: 4
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    y: 2
+                    text: qsTr("Preview on Desktop")
+                    checked: win.live
+                    onClicked: {
+                        if (!win.checkPreview()) {
+                            checked = Qt.binding(() => win.live);
+                            return;
+                        }
+                        win.live = checked;
+                        tint.stop();
+                        pending.stop();
+                        if (checked) {
+                            win.apply();
+                        } else {
+                            const draft = win.cfg;
+                            win.cfg = Object.assign({}, win.saved, {_pins:draft._pins});
+                            win.apply();
+                            win.cfg = draft;
+                        }
+                        win.refreshPalette();
+                    }
+                }
                 Caption {
                     x: 15
                     y: 13
@@ -1637,7 +1828,7 @@ ApplicationWindow {
                     readonly property string heading: win.comparing ? (win.stagedCandidate ? "CURRENT SETTINGS" : "SAVED SETTINGS")
                         : win.previewTile ? "PREVIEW   /   " + win.previewTile.text
                         : win.stagedCandidate ? "VARIATION PREVIEW" : win.page === 4 ? "SYSTEM PREVIEW" : "PREVIEW"
-                    width: parent.width - 30
+                    width: liveControl.x - 24
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
                     text: (win.page === 1 || win.page === Cat.widgetsPage) && ["left", "right"].includes(side)
@@ -1793,7 +1984,7 @@ ApplicationWindow {
                         ToolTip.text: "Hold to compare (C toggles)"
                     }
                     Chip {
-                        visible: win.supportsVariations
+                        visible: win.supportsVariations && win.pins.length > 0
                         text: win.pins.length + " pinned"
                         enabled: win.pins.length > 0
                         onClicked: pinTray.open()
@@ -1810,6 +2001,7 @@ ApplicationWindow {
             }
             ColumnLayout {
                 visible: win.gallery
+                Layout.fillHeight: !win.exploring
                 Layout.fillWidth: true
                 spacing: 6
                 RowLayout {
@@ -1838,7 +2030,7 @@ ApplicationWindow {
                     }
                     Item { Layout.fillWidth: true }
                     Chip {
-                        text: win.width < 960 ? "+ Save" : "Save variation"
+                        text: qsTr("Save preset")
                         enabled: !!win.stagedCandidate && !win.comparing
                         onClicked: savePreset.open()
                     }
@@ -1896,52 +2088,118 @@ ApplicationWindow {
                     text: win.variationResult.status ?? ""
                     color: StudioStyle.dim
                 }
-                GridLayout {
+                RowLayout {
+                    visible: !win.exploring
+                    Chip {
+                        text: qsTr("Back")
+                        onClicked: win.gallery = false
+                    }
+                    Repeater {
+                        model: [qsTr("All"), qsTr("Built-in"), qsTr("Saved")]
+                        Chip {
+                            required property int index
+                            required property string modelData
+                            visible: win.page !== 4
+                            text: modelData
+                            chosen: win.presetFilter === index
+                            objectName: "preset-filter-" + index
+                            onClicked: win.presetFilter = index
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                    Chip {
+                        text: qsTr("Save preset")
+                        onClicked: { win.previewTile = null; savePreset.open(); }
+                    }
+                }
+                Flickable {
+                    id: componentLibrary
+                    objectName: "component-library"
                     visible: !win.exploring
                     Layout.fillWidth: true
-                    columns: 2
-                    uniformCellWidths: true
-                    columnSpacing: 10
-                    rowSpacing: 10
-                    Repeater {
-                        id: styleTiles
-                        model: win.gallery && !win.exploring ? win.builtIns : []
-                        PreviewChip {
-                            id: styleTile
-                            required property var modelData
-                            tiles: styleTiles
-                            columns: 2
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 1
-                            Layout.preferredHeight: Math.max(106, Math.min(226, (win.height - win.specimenHeight - 225) / 2))
-                            objectName: "tile-" + index
-                            text: modelData.name
-                            sample: Object.assign({}, win.cfg, win.styleValues(index))
-                            readonly property int thickness: sample[["left","right"].includes(sample["bar.position"]) ?
-                                "bar.size-vertical" : "bar.size-horizontal"]
-                            chosen: win.previewTile ? win.previewTile === styleTile : Cat.matches(win.cfg, win.styleValues(index))
-                            onClicked: win.chooseTile(index)
-                            contentItem: ColumnLayout {
-                                Thumbnail {
-                                    objectName: "style-preview-" + styleTile.index
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    values: styleTile.sample
-                                    playing: win.previewTile === styleTile
+                    Layout.fillHeight: true
+                    clip: true
+                    contentWidth: width
+                    contentHeight: presetGrid.height
+                    ScrollBar.vertical: ScrollBar {}
+                    GridLayout {
+                        id: presetGrid
+                        width: parent.width - 10
+                        columns: 2
+                        uniformCellWidths: true
+                        columnSpacing: 10
+                        rowSpacing: 8
+                        Repeater {
+                            id: styleTiles
+                            model: !win.gallery || win.exploring ? [] : win.presetFilter === 1 ? win.builtIns
+                                : win.presetFilter === 2 ? win.savedComponents : win.savedComponents.concat(win.builtIns)
+                            onCountChanged: componentLibrary.contentY = 0
+                            PreviewChip {
+                                id: styleTile
+                                required property var modelData
+                                readonly property bool builtin: modelData.builtIn !== undefined
+                                tiles: styleTiles
+                                columns: 2
+                                Layout.fillWidth: true
+                                Layout.preferredWidth: 1
+                                Layout.preferredHeight: Math.max(104, Math.min(180, (componentLibrary.height - 10) / 2))
+                                objectName: "tile-" + index
+                                text: modelData.name
+                                sample: Object.assign({}, win.cfg, win.componentValues(modelData))
+                                chosen: win.previewTile ? win.previewTile === styleTile : Cat.matches(win.cfg, win.componentValues(modelData))
+                                onClicked: win.loadComponent(modelData)
+                                onActiveFocusChanged: {
+                                    if (!activeFocus) return;
+                                    if (y < componentLibrary.contentY) componentLibrary.contentY = y;
+                                    else if (y + height > componentLibrary.contentY + componentLibrary.height)
+                                        componentLibrary.contentY = y + height - componentLibrary.height;
                                 }
-                                Label {
-                                    text: win.page === 1 ? styleTile.text + "   ·   " + styleTile.thickness + " px" : styleTile.text
-                                    font.bold: true
-                                    Layout.alignment: Qt.AlignHCenter
+                                contentItem: ColumnLayout {
+                                    objectName: styleTile.builtin ? "default-component-" + styleTile.modelData.builtIn
+                                        : "saved-component-" + styleTile.index
+                                    Thumbnail {
+                                        objectName: "style-preview-" + styleTile.index
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        values: styleTile.sample
+                                        playing: win.previewTile === styleTile
+                                    }
+                                    RowLayout {
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: styleTile.text
+                                            textFormat: Text.PlainText
+                                            elide: Text.ElideRight
+                                            font.bold: true
+                                        }
+                                        Label {
+                                            visible: styleTile.builtin
+                                            text: qsTr("Built-in")
+                                            color: StudioStyle.dim
+                                        }
+                                        DeleteButton {
+                                            visible: !styleTile.builtin
+                                            objectName: "delete-component-" + styleTile.index
+                                            itemName: styleTile.text
+                                            onClicked: win.confirmPresetDelete(styleTile.text, !!styleTile.modelData.legacy)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    Label {
+                        visible: !styleTiles.count
+                        text: qsTr("No saved presets yet")
+                        x: 10
+                        y: 10
+                    }
                 }
             }
             RowLayout {
-                visible: !win.gallery
+                visible: !win.gallery && win.page !== Cat.widgetsPage
                 spacing: 8
+                Layout.fillWidth: true
                 Row {
                     visible: win.page === 4
                     spacing: 5
@@ -1991,19 +2249,25 @@ ApplicationWindow {
                 }
                 Chip {
                     visible: win.page < 4
-                    text: "More…"
+                    text: qsTr("All presets")
                     objectName: "more-components"
-                    onClicked: componentLibrary.open()
+                    onClicked: win.openGallery()
                 }
+                Item { visible: win.page < 4; Layout.fillWidth: true }
                 Chip {
                     visible: win.page < 4
-                    text: "+ Save"
+                    text: qsTr("Save preset")
                     objectName: "save-component"
-                    Accessible.name: "Save component variation"
                     onClicked: savePreset.open()
                 }
                 Item {
+                    visible: win.page >= 4
                     Layout.fillWidth: true
+                }
+                Chip {
+                    visible: win.page === 4
+                    text: qsTr("Themes")
+                    onClicked: { schemes.palettes = false; schemes.open(); }
                 }
                 Chip {
                     visible: win.page === 4 && win.activeInfo.custom === true
@@ -2015,26 +2279,6 @@ ApplicationWindow {
                     visible: win.page === 4
                     text: win.details ? "Apps  •" : "Apps"
                     onClicked: compatibility.open()
-                }
-                SchemeSwitch {
-                    objectName: "live-desktop"
-                    enabled: !win.saving
-                    text: win.page === 4 || win.width >= 960 ? "Live desktop" : "Live"
-                    checked: win.live
-                    onClicked: {
-                        win.live = checked;
-                        tint.stop();
-                        pending.stop();
-                        if (checked) {
-                            win.apply();
-                        } else {
-                            const draft = win.cfg;
-                            win.cfg = Object.assign({}, win.saved, {_pins:draft._pins});
-                            win.apply();
-                            win.cfg = draft;
-                        }
-                        win.refreshPalette();
-                    }
                 }
             }
             RowLayout {
@@ -2053,9 +2297,9 @@ ApplicationWindow {
                         onClicked: win.loadComponent(modelData)
                     }
                 }
-                Chip { text: "More…"; onClicked: componentLibrary.open() }
-                Chip { text: "+ Save"; onClicked: savePreset.open() }
+                Chip { text: qsTr("All presets"); onClicked: win.openGallery() }
                 Item { Layout.fillWidth: true }
+                Chip { text: qsTr("Save preset"); onClicked: savePreset.open() }
             }
             Rectangle {
                 Layout.fillWidth: true
@@ -2425,13 +2669,60 @@ ApplicationWindow {
                         });
                     }
                     width: ListView.view.width - 14
-                    height: 54
+                    readonly property bool gap: modelData.key === "inner" || modelData.key === "outer"
+                    readonly property bool mixed: gap && typeof value === "string"
+                    readonly property var sides: mixed ? value.split(" ").map(Number) : [value, value, value, value]
+                    property bool expanded: false
+                    height: 54 + (expanded ? sideControls.height : 0)
+                    Column {
+                        id: sideControls
+                        y: 54
+                        width: parent.width - 88
+                        x: 52
+                        visible: field.expanded
+                        Repeater {
+                            model: field.gap ? [qsTr("Top"), qsTr("Right"), qsTr("Bottom"), qsTr("Left")] : []
+                            RowLayout {
+                                required property int index
+                                required property string modelData
+                                width: sideControls.width
+                                height: 42
+                                Label { Layout.preferredWidth: 100; text: parent.modelData }
+                                Slider {
+                                    Layout.fillWidth: true
+                                    objectName: field.modelData.key + "-" + parent.index
+                                    Accessible.name: field.modelData.name + " " + parent.modelData
+                                    from: 0
+                                    to: Math.max(field.opt.max, field.sides[parent.index])
+                                    stepSize: 1
+                                    value: field.sides[parent.index]
+                                    onPressedChanged: {
+                                        if (pressed)
+                                            win.dragOrigin = win.cfg;
+                                        else
+                                            win.endDrag(false);
+                                    }
+                                    onMoved: {
+                                        const next = field.sides.slice();
+                                        next[parent.index] = value;
+                                        field.set(next.every(v => v === next[0]) ? next[0] : next.join(" "));
+                                    }
+                                }
+                                Label {
+                                    Layout.preferredWidth: 65
+                                    horizontalAlignment: Text.AlignRight
+                                    text: field.sides[parent.index] + " px"
+                                    color: theme.accent
+                                }
+                            }
+                        }
+                    }
                     Chip {
                         id: pin
                         visible: field.modelData.page !== Cat.effectsPage
                         width: visible ? implicitWidth : 0
                         objectName: "pin-" + field.modelData.key
-                        anchors.verticalCenter: parent.verticalCenter
+                        y: (54 - height) / 2
                         leftPadding: 0
                         rightPadding: 0
                         topPadding: 0
@@ -2455,16 +2746,16 @@ ApplicationWindow {
                     Loader {
                         anchors.right: parent.right
                         anchors.rightMargin: 36
-                        anchors.verticalCenter: parent.verticalCenter
+                        y: (54 - height) / 2
                         sourceComponent: field.opt === "effectColor" ? effectColor
                             : field.modelData.key === "blur.variant" ? blurStyle
                             : field.opt && field.opt.length !== undefined ? choices : field.opt ? slider : toggle
                     }
                     ResetButton {
                         anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
+                        y: (54 - height) / 2
                         width: 34
-                        enabled: !win.saving && field.value !== win.saved[field.modelData.key]
+                        enabled: !win.saving && win.fieldChanged(field.modelData.key)
                         Accessible.name: "Reset " + field.modelData.name
                         onClicked: win.resetField(field.modelData)
                     }
@@ -2534,14 +2825,36 @@ ApplicationWindow {
                     Component {
                         id: slider
                         RowLayout {
-                            width: Math.min(370, field.width - 255)
+                            width: Math.min(ownership.visible ? 455 : 370, field.width - 230)
+                            Chip {
+                                id: ownership
+                                readonly property string key: field.modelData.key
+                                readonly property bool custom: !!win.cfg["_custom_" + key]
+                                objectName: "ownership-" + key
+                                visible: win.geometryKeys.includes(key)
+                                text: custom ? qsTr("Custom") : qsTr("System")
+                                chosen: custom
+                                enabled: custom && !win.saving
+                                Accessible.name: custom ? qsTr("Use system value for %1").arg(field.modelData.name) : text
+                                ToolTip.visible: hovered && custom
+                                ToolTip.text: qsTr("Use system value for %1").arg(field.modelData.name)
+                                onClicked: win.useSystem(key)
+                            }
+                            Chip {
+                                visible: field.gap
+                                objectName: "sides-" + field.modelData.key
+                                chosen: field.expanded
+                                text: qsTr("Sides") + (chosen ? " ▴" : " ▾")
+                                Accessible.name: field.modelData.name + " " + qsTr("Sides")
+                                onClicked: field.expanded = !field.expanded
+                            }
                             Slider {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 80
                                 from: field.opt.min
                                 to: field.modelData.key === "bar.background-alpha" && win.cfg["bar.effect"] === "glassy" ? 60 : field.opt.max
-                                stepSize: 1
-                                value: Number(field.value)
+                                stepSize: field.opt.step ?? 1
+                                value: field.mixed ? field.sides[0] : Number(field.value)
                                 objectName: "slider-" + field.modelData.key
                                 Accessible.name: field.modelData.name
                                 onPressedChanged: {
@@ -2550,12 +2863,12 @@ ApplicationWindow {
                                     else
                                         win.endDrag(false);
                                 }
-                                onMoved: field.set(value)
+                                onMoved: field.set(field.opt.step ? Number(value.toFixed(1)) : value)
                             }
                             Label {
                                 Layout.preferredWidth: 65
                                 horizontalAlignment: Text.AlignRight
-                                text: field.modelData.key === "bar.background-alpha" && win.cfg["bar.effect"] === "glassy" ? Math.min(60, field.value) + " %" : field.modelData.key === "rest" && field.value > win.cfg.cell ? win.cfg.cell + " / " + field.value + " px" : field.modelData.key === "height" && field.value > win.cfg["bar.size-horizontal"] - 4 ? (win.cfg["bar.size-horizontal"] - 4) + " / " + field.value + " px" : field.value + " " + field.opt.unit
+                                text: field.mixed ? qsTr("Mixed") : field.modelData.key === "bar.background-alpha" && win.cfg["bar.effect"] === "glassy" ? Math.min(60, field.value) + " %" : field.modelData.key === "rest" && field.value > win.cfg.cell ? win.cfg.cell + " / " + field.value + " px" : field.modelData.key === "height" && field.value > win.cfg["bar.size-horizontal"] - 4 ? (win.cfg["bar.size-horizontal"] - 4) + " / " + field.value + " px" : field.value + " " + field.opt.unit
                                 color: theme.accent
                             }
                         }
@@ -2569,28 +2882,18 @@ ApplicationWindow {
                     }
                 }
             }
-            Item { Layout.fillHeight: win.page === 4 || win.gallery }
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    color: StudioStyle.dim
-                    text: win.saving ? "Refreshing theme…" : win.error || win.notice ||
-                          (win.stagedCandidate ? "Preview in Rice Studio" :
-                           win.dirty ? win.changedFields.length + " unsaved changes" : "Saved")
-                }
-                Chip {
-                    text: win.saving ? "Cancel refresh" : "Desktop status"
-                    onClicked: win.saving ? backend.cancelTheme() : desktopReport.open()
-                }
-                Chip {
-                    text: "Changes"
-                    enabled: win.dirty
-                    onClicked: changes.open()
-                }
+            Item { Layout.fillHeight: win.page === 4 && !win.gallery }
+            Chip {
+                objectName: "reset-tab"
+                Layout.alignment: Qt.AlignLeft | Qt.AlignBottom
+                visible: !win.gallery
+                text: qsTr("Reset tab")
+                enabled: win.tabChanges.length > 0 && !win.saving
+                ToolTip.visible: hovered || visualFocus
+                ToolTip.text: qsTr("Restore saved settings for %1").arg(Cat.pages[win.page])
+                Accessible.description: ToolTip.text
+                onClicked: win.restoreChanges(win.tabChanges)
             }
-
         }
         Item { Layout.preferredWidth: win.contentGutter }
     }

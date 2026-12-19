@@ -46,6 +46,7 @@ function setup(){
     add(2,"outer","Outer gap",7,range(0,40))
     add(2,"border","Border width",1,range(0,6))
     add(2,"corners","Corner radius",9,range(0,32))
+    add(2,"roundingPower","Rounding power",2,{min:1,max:10,step:0.1,unit:""})
     for (const effect of effects) {
         const prefix = effect.toLowerCase() + "."
         add(effectsPage, prefix + "mode", effect, "System", ["System", "On", "Off"])

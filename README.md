@@ -4,7 +4,19 @@ A local editor for Hyprland and Omarchy. The sidebar contains Workspaces, Top Ba
 
 ## Install on Omarchy
 
-Use a disposable Omarchy profile for this beta. You need the Quickshell bar, JSON shell layout, theme hooks and Lua-based Hyprland configuration. **Live desktop starts enabled.** Clicking a preset can write desktop settings before Save, and a crash can leave those changes in place. Back up your desktop configuration first.
+Use a disposable Omarchy profile for this beta. You need the Quickshell bar, JSON shell layout, theme hooks and Lua-based Hyprland configuration. **Preview on Desktop starts off each time you open Rice Studio.** Enabling it writes the current draft to your desktop before you apply it. A crash can leave those changes in place. Back up your desktop configuration first.
+
+### Compatibility for private testing
+
+| Component | Local evidence | Limits |
+|---|---|---|
+| Omarchy 4.6.1-1 | Stock theme templates, JSON bar layout, personal install and setup | Full shell restart on a second machine remains unverified |
+| Hyprland 0.57.2-12.1 | Nested compositor with Lua, four-sided gaps and fractional rounding power | Classic hyprland.conf and other compositor versions are unverified |
+| Qt 6.12.1 | Offscreen Qt Quick, 125% scaling, English and Danish | Build minimum 6.8. Other minor versions and multiple displays need testing |
+| Python 3.14 | Setup and theme helpers | Requires 3.11 or later |
+| Personal prefix | Standard HOME, ~/.config and ~/.local | Alternate config roots and system-wide integration are outside this test |
+
+If your desktop differs, keep the test in a disposable profile. Skip setup, Preview on Desktop and Apply all. The helper rejects missing or ambiguous Lua loaders, unsupported shell layouts, conflicting assets and linked targets. It cannot detect every incompatible version. Installing the files alone does not activate integration.
 
 ### 1. Build and test
 
@@ -21,7 +33,7 @@ Continue once all tests pass. If the session has no D-Bus, run `dbus-run-session
 
 ### 2. Install for your account
 
-Close any running copy of Rice Studio. This command installs the app, launcher and two Omarchy theme hooks, runs the settings migration and updates an existing Rice Studio widget. Run it without sudo.
+Close any running copy of Rice Studio. This installs the app, launcher and bundled resources. It leaves your desktop configuration, plugins and hooks alone. Run it without sudo.
 
 ```sh
 cmake --install build --prefix "$HOME/.local"
@@ -29,20 +41,32 @@ cmake --install build --prefix "$HOME/.local"
 
 ### 3. Connect the desktop
 
-For workspace and Hyprland integration, run the setup helper once. It backs up changed files under `~/.config/ricestudio/backups/setup-*`, installs the workspace widget, replaces the stock workspace entry or adds one on the left, and adds a loader to `~/.config/hypr/hyprland.lua`. For a custom Omarchy location, set `OMARCHY_PATH` to the installation root first.
+To opt into desktop integration, run the setup helper. It installs two theme hooks and records the integration in `~/.config/ricestudio/integration.json`. It backs up changed files under `~/.config/ricestudio/backups/setup-*`, installs the workspace widget, replaces the stock workspace entry or adds one on the left, and adds a loader to `~/.config/hypr/hyprland.lua`. For a custom Omarchy location, set `OMARCHY_PATH` to the installation root first.
 
 ```sh
 python3 ~/.local/share/ricestudio/setup_desktop.py
 ```
 
-Sign out and back in. Open **Rice Studio** from the launcher or run `~/.local/bin/ricestudio`. To explore in the editor, turn off **Live desktop** before selecting a preset. **Save** applies your draft to the desktop even with Live off.
+Sign out and back in. Open **Rice Studio** from the launcher or run `~/.local/bin/ricestudio`. Select a preset to preview it in the editor. Turn **Preview on Desktop** on to try the draft on your desktop, then off to restore the saved settings while keeping your draft. **Apply all** applies your draft to the desktop even with Live off.
+
+If a file written by the current preview changes externally, Rice Studio pauses updates. **Cancel** keeps your draft and leaves the switch on if it was enabled. Continue editing locally, then choose **Review changes**. **Back up and restore all** copies modified files into a private folder under `~/.config/ricestudio/external-*`, restores the files as they were before preview and discards edits across all tabs. **Desktop status** shows the backup location.
+
+After an interrupted desktop preview, reopen Rice Studio. It checks the files against the original, previous and intended contents recorded in `~/.config/ricestudio/desktop-preview.json`. If it recognizes every file, it restores the originals and opens the last journaled draft in the editor with Preview off. Unexpected contents pause recovery for review. Edits made after the last preview write may be lost. Color previews have separate theme recovery.
+
+If Apply finished saving but the Hyprland reload failed or was interrupted, the saved settings stay in place. Use **Retry reload** in **Desktop status**. A successful reload request does not verify the running desktop settings.
 
 ## Experiment without losing your choices
 
 1. Pin settings you want to keep. You can still change a pinned setting directly.
 2. Open **Variations** on a design page. Choose the aspects and range in **Variation settings**. Use the arrow keys or click a thumbnail to preview it. **Regenerate** creates another set. Each component remembers its own choices.
 3. Hold **Compare** or press C to see the draft. **Keep** adds the variation to the draft as one undo step.
-4. Use **+ Save** in the preset row to name a component, or **Save variation** to collect a preview directly. The row shows the four most recent saves, with built-in presets filling empty slots. **More…** shows both saved and built-in presets with thumbnails. **Gallery** previews the built-ins side by side. Hover a preset or variation to try it in the main preview, or use the arrow keys to browse. Motion replays automatically. Click or press Enter to choose a preset. Generated variations still require **Keep**. **Saved looks** stores whole designs. **Save** commits the desktop draft.
+4. Use **All presets** (Ctrl+G) to browse saved and built-in designs. Hover or use the arrow keys to preview, press Enter to choose, and Escape to go back. **Save preset** stores a reusable design for the current component. **Saved looks** stores whole designs.
+5. Click the unsaved change count to review individual settings across tabs. **Reset tab** at the lower left restores the current tab’s saved settings. **Discard all** restores saved settings across every tab. Both actions support Ctrl+Z while the editor stays open. **Apply all** (Ctrl+S) commits the draft across tabs. The closing dialog covers all tabs.
+6. If Hyprland fails to reload, **Retry reload** asks it to read the files again. It leaves the files untouched. If other edits are pending, use **Desktop status** to retry the reload separately.
+
+**Windows** reads inner gaps, outer gaps, border width, rounding and rounding power from the running Hyprland session on startup and after configuration reloads. Inherited fields follow changes to your own configuration once Hyprland loads them. Rice Studio saves overrides individually. For example, changing only rounding leaves your gaps and border alone. Choosing an outer gap of 7 when the inherited value is 19 keeps 7 as an explicit override. Each geometry control shows **System** or **Custom**. Click **Custom** to return just that control to **System**. Preview or apply the change to read the current inherited value from Hyprland. **Reset tab** and **Discard all** restore your last saved settings, including saved overrides.
+
+The editor reports differences between requested and effective values. Expand **Sides** on either gap to edit Top, Right, Bottom and Left separately. **Mixed** means the sides differ. Moving the main slider sets all four sides to the same value. A side edit makes the entire gap Custom. Choose System to release all four together. Rounding power controls the corner curve independently of the radius. If an option cannot be read, its control retains the previous value or a fallback. Untouched fields remain omitted from new overrides. Earlier profiles retain existing assignments found in the managed Lua file.
 
 Workspace variations coordinate labels, shapes, spacing and indicators. Windows pairs inner and outer gaps with border and corner treatments. Motion coordinates timing, distance and zoom. Use **Replay samples** to compare animations. In Colors, **Preserve color** keeps the current hues while varying lightness. Turn it off to explore coordinated tints.
 
@@ -52,23 +76,23 @@ Workspace variations coordinate labels, shapes, spacing and indicators. Windows 
 
 Click a zone in the bar preview to open **Widgets**. Drag a card or list row to reorder it within its zone. On touchscreens, press and hold first. Press Escape to cancel or use Undo after dropping. Use the inspector to reorder, move, hide or restore it, or edit the clock format. Tray and Hidden have their own tabs.
 
-Bar changes are staged alongside other desktop settings. Omarchy reads bar edits directly. Crossing the native 35% glass limit adds or removes a Hyprland blur rule for the translucent bar and reloads Hyprland’s configuration. Rice Studio uses `hyprctl reload config-only` for window, effects, motion and glass edits to preserve live monitor scaling and placement. Save to retain the hidden widget list for later sessions.
+Bar changes are staged alongside other desktop settings. Omarchy reads bar edits directly. Crossing the native 35% glass limit adds or removes a Hyprland blur rule for the translucent bar and reloads Hyprland’s configuration. Rice Studio uses `hyprctl reload config-only` for window, effects, motion and glass edits to preserve live monitor scaling and placement. Use **Apply all** to retain the hidden widget list for later sessions.
 
 ## Effects
 
-Choose **Blur**, **Shadow** or **Glow**. **System** inherits the desktop configuration. **On** applies the displayed options, and **Off** disables that effect. Editing an option turns its effect on. Use **Live desktop** to see the compositor’s rendering on your windows, including animated blur styles. The specimen approximates the effects on a translucent sample window.
+Choose **Blur**, **Shadow** or **Glow**. **System** inherits the desktop configuration. **On** applies the displayed options, and **Off** disables that effect. Editing an option turns its effect on. Use **Preview on Desktop** to see the compositor’s rendering on your windows, including animated blur styles. The specimen approximates the effects on a translucent sample window.
 
-Blur controls the compositor’s shared blur, including glass surfaces. Shadow controls the outer shade and its offset. Glow colors the inside edges of windows. Its color defaults to **System accent**. Choose **Border** to follow the theme’s border color or **Custom** to keep a fixed color. The two theme colors follow theme changes even when Rice Studio is closed. Each supports Compare, Undo, Save and whole-design looks.
+Blur controls the compositor’s shared blur, including glass surfaces. Shadow controls the outer shade and its offset. Glow colors the inside edges of windows. Its color defaults to **System accent**. Choose **Border** to follow the theme’s border color or **Custom** to keep a fixed color. The two theme colors follow theme changes even when Rice Studio is closed. Each supports Compare, Undo, Apply all and whole-design looks.
 
 ## Colors
 
-**Browse → Themes** lists installed Omarchy themes, with the active theme first. Confirm a selection to switch the whole theme and wallpaper. **Browse → Palettes** (Ctrl+P) recolors the current theme and keeps its wallpaper. Switching from Omarchy's own menu also updates the bar, workspace strip, window borders and editor. The editor can stay closed.
+**Themes** lists installed Omarchy themes, with the active theme first. Confirm a selection to switch the whole theme and wallpaper. **Themes → Palettes** (Ctrl+P) recolors the current theme and keeps its wallpaper. Switching from Omarchy's own menu also updates the bar, workspace strip, window borders and editor. The editor can stay closed.
 
 Edit Surface, Text, Accent, Muted text, Border and Alert with the picker or a six-digit hex value. The swatches in the terminal preview and variation cards match these six inputs in order. Pin an input to keep it across palette presets and variations. Auto uses the surface to choose light or dark. A manual override retains the original six inputs. Unchanged colors keep their native roles. Generated text and accent colors target 4.5 to 1 contrast, and separators target 3 to 1.
 
-**Live desktop** previews draft palettes through Omarchy when enabled. The color dialog waits 1.5 seconds after the last change, and the in-app specimen updates immediately. Turning Live desktop off restores the saved palette and keeps your draft in the editor. A theme refresh can restart some tools or invoke existing theme hooks. Use **Desktop status** to see file writes, reload results and refresh errors. **Save theme** commits the current palette under its existing name. A stock theme gets a personal overlay, and a personal theme keeps its own folder. The old Rice Studio theme is still available.
+**Preview on Desktop** previews draft palettes through Omarchy when enabled. The color dialog waits 1.5 seconds after the last change, and the in-app specimen updates immediately. Turning Preview on Desktop off restores the saved palette and keeps your draft in the editor. A theme refresh can restart some tools or invoke existing theme hooks. Use **Desktop status** to see file writes, reload results and refresh errors. **Apply all** commits the current palette under its existing name. A stock theme gets a personal overlay, and a personal theme keeps its own folder. The old Rice Studio theme is still available.
 
-**Revert** restores the last save. **Reset to original** removes Rice Studio's edits for the current theme and restores its original files. The editor retains an unsaved palette separately when you switch themes. If interrupted during a preview, reopen the editor to recover the saved theme. Conflicting external edits are reported instead of silently overwritten.
+**Reset tab** on Colors restores just the saved palette. **Reset to original** removes Rice Studio's edits for the current theme and restores its original files. The editor retains an unsaved palette separately when you switch themes. If interrupted during a preview, reopen the editor to recover the saved theme. Conflicting external edits are reported instead of silently overwritten.
 
 **Apps** shows refresh errors and exceptions. Omarchy handles terminal profiles, GTK appearance, Qt, and supported editors. When a bundled configuration would override edited colors, Rice Studio uses Omarchy's own templates. A theme-set hook selects the generated VS Code palette for edited themes with bundled descriptors, respecting Omarchy's editor opt-outs. Some apps have independent settings or need a restart.
 
@@ -78,11 +102,11 @@ Edit Surface, Text, Accent, Muted text, Border and Alert with the picker or a si
 | Ctrl+J | Component variations |
 | C | Toggle comparison |
 | Ctrl+P | Color scheme picker |
-| Ctrl+G / Ctrl+L | Gallery / saved looks |
+| Ctrl+G / Ctrl+L | All presets / saved looks |
 | Space | Cycle sample workspace or replay motion |
 | Ctrl+Up / Down | Previous / next page |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
-| Ctrl+S | Save |
+| Ctrl+S | Apply all tabs |
 | Ctrl+Q / F1 | Close / shortcuts |
 
 ## Workshop
@@ -94,7 +118,7 @@ Open **Workshop** and choose a card with the mouse or **Ctrl+1** through **Ctrl+
 - **Fonts** compares installed monospace families side by side. Use the shared sample size slider, then save the candidate before applying it. Agents can suggest other fonts and explain installation. Rice Studio never installs packages.
 - **Matching set** combines existing drafts or accepts one coordinated result. Save a manual collection, then select which members to apply. All four are selected initially.
 
-Use the trash button on a creation to remove it from Recent and the gallery. Deleting a recolor also removes its matching wallpaper and intro from the theme chooser. Undo restores both. A shared creation disappears from all its cards. **Undo delete** recovers the last deletion during this session. Workshop retains the files on disk to keep applied wallpapers and backups usable. Saved component variations have a delete button under **More…**, and saved looks have one under **Saved looks**. Deleting these presets leaves your current settings intact.
+Use the trash button on a creation to remove it from Recent and the gallery. Deleting a recolor also removes its matching wallpaper and intro from the theme chooser. Undo restores both. A shared creation disappears from all its cards. **Undo delete** recovers the last deletion during this session. Workshop retains the files on disk to keep applied wallpapers and backups usable. Saved component presets have a delete button under **All presets**, and saved looks have one under **Saved looks**. Deleting these presets leaves your current settings intact.
 
 **Visual reference** suggests a direction from the shared desktop and wallpaper, or you can choose a style and see its keywords. Workshop uses local color and brightness measurements plus recognizable words in the wallpaper filename. It includes a small preview and a text map of light and shadow when you share a wallpaper. Your written direction takes priority. **Make** asks for one draft and a single check, with one repair if needed. The agent controls its own runtime. **Explore ideas** asks for two directions before creation. **Make with agent** uses the default returned by `omarchy default agent`. The button shows its name when available. Review the compact context previews. **Properties** lets you expand a category to see the exact values. Only the checkboxes control sharing. Uncheck any categories you want to omit and choose a source before launching. A wallpaper is copied into the project when included. The selected agent may use an external provider and runs with its own permissions. Rice Studio needs no AI subscription or API key. Without a compatible agent, **Copy brief** copies instructions pointing to local files for another coding agent on this computer.
 
@@ -108,6 +132,22 @@ The build copies the seven [skills](skills) to `build/skills`. Installation plac
 
 Close the running editor. On Omarchy with Python 3.11 or newer, run `bin/test` to build and test, then `cmake --install build --prefix ~/.local`. Run `python3 tests/theme_transactions.py` for the optional isolated integration test against the installed Omarchy templates.
 
-A personal install backs up the existing widget under `~/.local/state/omarchy/ricestudio-backups`. The one-time migration backs up shell, Hyprland and profile files in `~/.config/ricestudio/backups/pre-0.6`. It removes the previous fixed color overrides while retaining bar size, opacity, layout and motion. It also extends the recognized After Hours motion block to all themes. If the widget or loader is missing, run the setup command above.
+Rerun the setup command to update recorded hooks and widgets. If a file differs from the recorded version, inspect it before proceeding. Keep your own backup. Installation no longer runs the historical color migration. Older profiles may contain overrides for every gap, border and radius even if you only edited one field. Existing assignments remain Custom. Release unwanted overrides individually with **Custom**, then **Apply all**. Check the inherited values before making other changes.
+
+## Disconnect or recover from a terminal
+
+Close the editor. If Hyprland cannot start, switch to a TTY, sign in and disconnect the recognized loader first.
+
+```sh
+python3 ~/.local/share/ricestudio/setup_desktop.py --disable-loader
+```
+
+This leaves the generated Lua and recovery journals available for review. Restart the session, reopen the editor and resolve pending recovery. To disconnect the integration created by this setup helper, close the app and run
+
+```sh
+python3 ~/.local/share/ricestudio/setup_desktop.py --remove
+```
+
+Sign out and back in. Removal restores recorded files, keeps modified hooks and widget files, and retains profiles and backups. It leaves the application installed. Integration from older versions without a setup record needs manual review. Compare the original setup backup with your current shell layout, hooks and Lua before removing older entries. If a theme conflict blocks recovery, preserve a copy of the edited file and the journal. Review the reported path against the original and intended versions before retrying. Never delete recovery files to bypass a conflict.
 
 Saved geometry and motion remain in `~/.config/ricestudio`. The theme records in its `themes` subfolder include original personal files for Reset. Preserve these when moving your settings. The application runs no background service.
