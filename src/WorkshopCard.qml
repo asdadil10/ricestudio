@@ -15,6 +15,7 @@ AbstractButton {
     hoverEnabled: true
     padding: 10
     background: Rectangle {
+        Behavior on color { StudioTint {} }
         color: card.selected ? StudioStyle.selected : StudioStyle.panel
         radius: StudioStyle.controlRadius
         border.color: card.visualFocus || card.hovered || card.selected ? theme.accent : StudioStyle.line

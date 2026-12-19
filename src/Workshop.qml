@@ -44,7 +44,62 @@ ColumnLayout {
         hoveredAsset = null
     }
     onLibraryFilterChanged: clearHover()
-    onMoreChanged: clearHover()
+    property real libraryOrigin: 0
+    property bool revealPending: false
+    property bool collapsing: false
+    property real extraOpacity: 1
+    StudioScroll { id: libraryScroll; view: scroll.contentItem as Flickable }
+    Connections {
+        target: scroll.contentItem
+        function onMovementStarted() {
+            // A manual gesture takes over from either direction of travel.
+            studio.revealPending = false
+            overflowFade.stop()
+            studio.collapsing = false
+            studio.extraOpacity = 1
+        }
+    }
+    StudioMotion {
+        id: overflowFade
+        target: studio
+        property: "extraOpacity"
+        profile: studio.collapsing ? StudioStyle.scrollOut : StudioStyle.scrollIn
+        onFinished: if (studio.collapsing) studio.more = false
+    }
+    onMoreChanged: {
+        clearHover()
+        libraryScroll.stop()
+        overflowFade.stop()
+        collapsing = false
+        revealPending = more
+        extraOpacity = more ? 0 : 1
+        if (more) libraryOrigin = scroll.contentItem.contentY
+    }
+    function revealLibraryRow() {
+        if (!revealPending || !more || collapsing) return
+        revealPending = false
+        const row = libraryGrid.cardHeight + libraryGrid.spacing
+        const bottom = libraryGrid.y + libraryGrid.cardHeight + row
+        const distance = Math.min(row, Math.max(0, bottom - scroll.availableHeight - libraryOrigin))
+        libraryScroll.moveTo(libraryOrigin + distance)
+        overflowFade.to = 1
+        overflowFade.restart()
+    }
+    function collapseLibrary(destination) {
+        clearHover()
+        revealPending = false
+        overflowFade.stop()
+        collapsing = true
+        // Retain the extra cards until the viewport has returned. Shrinking
+        // the model first would clamp contentY before it could animate.
+        libraryScroll.moveTo(destination)
+        if (!overflowFade.duration || !visible) {
+            more = false
+            return
+        }
+        overflowFade.to = 0
+        overflowFade.start()
+    }
     onInventoryChanged: clearHover()
     readonly property string themeKey: (paletteInfo.slug || "") + "/" + (paletteInfo.generation || "")
     onThemeKeyChanged: if (visible) themeRefresh.restart()
@@ -182,7 +237,7 @@ ColumnLayout {
             libraryFilter = 0
             processingName = args.name
             Qt.callLater(() => {
-                if (processingName) scroll.contentItem.contentY = Math.max(0, scroll.contentHeight - scroll.availableHeight)
+                if (processingName) libraryScroll.moveTo(scroll.contentHeight - scroll.availableHeight)
             })
         }
         scanning = args.op === "scan"
@@ -214,9 +269,9 @@ ColumnLayout {
         }
         baseFont = current.font || inventory.fonts[0] || ""
         candidate = item.font || inventory.fonts.find(name => name !== baseFont) || baseFont
-        more = false
         comparing = false
-        scroll.contentItem.contentY = 0
+        if (more) collapseLibrary(0)
+        else libraryScroll.moveTo(0)
     }
     function openCard(i) {
         if (scanning) {
@@ -224,6 +279,7 @@ ColumnLayout {
             return
         }
         if (section === i) return
+        more = false
         section = i
         toolChosen(kind)
         libraryFilter = 0
@@ -231,7 +287,13 @@ ColumnLayout {
         choose({})
     }
     function toggleGallery() {
-        if (library.length > libraryGrid.columns) more = !more
+        if (collapsing) {
+            overflowFade.stop()
+            collapsing = false
+            revealPending = true
+            revealLibraryRow()
+        } else if (more) collapseLibrary(libraryOrigin)
+        else if (library.length > libraryGrid.columns) more = true
     }
     function saveArt(both) {
         const assets = both ? {screensaver:editor.text, about:editor.text} : {[kind]:editor.text}
@@ -245,7 +307,13 @@ ColumnLayout {
         }
         run({op:"save", collection:true, assets:assets})
     }
-    onVisibleChanged: visible ? scan() : clearHover()
+    onVisibleChanged: {
+        if (visible) scan()
+        else {
+            clearHover()
+            if (collapsing) more = false
+        }
+    }
     Connections {
         target: backend
         function onWorkshopChanged() { studio.scan() }
@@ -332,7 +400,7 @@ ColumnLayout {
         target: Qt.application
         function onStateChanged() { if (Qt.application.state === Qt.ApplicationActive) studio.scan() }
     }
-    Shortcut { sequence: "Escape"; enabled: studio.visible && !studio.busy && studio.more && !naming.visible && !brief.visible && !restoreDialog.visible && !originalsDialog.visible && !conversion.visible && !removeDraft.visible; onActivated: studio.more = false }
+    Shortcut { sequence: "Escape"; enabled: studio.visible && !studio.busy && studio.more && !naming.visible && !brief.visible && !restoreDialog.visible && !originalsDialog.visible && !conversion.visible && !removeDraft.visible; onActivated: if (!studio.collapsing) studio.collapseLibrary(studio.libraryOrigin) }
     Shortcut { sequence: "Ctrl+1"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(0) }
     Shortcut { sequence: "Ctrl+2"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(1) }
     Shortcut { sequence: "Ctrl+3"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(2) }
@@ -482,6 +550,7 @@ ColumnLayout {
     }
     ScrollView {
         id: scroll
+        ContentFade { surface: scroll; trigger: studio.section + "/" + studio.comparing }
         Layout.fillHeight: true
         Layout.fillWidth: true
         contentWidth: availableWidth
@@ -786,9 +855,9 @@ ColumnLayout {
                                                             : {op:"undelete",id:studio.deletedId})
                 }
                 Chip {
-                    visible: studio.library.length > libraryGrid.columns
+                    visible: studio.more && studio.library.length > libraryGrid.columns
                     Layout.preferredWidth: 104
-                    text: studio.more ? "Show less" : "View all"
+                    text: "Show less"
                     onClicked: studio.toggleGallery()
                 }
             }
@@ -803,14 +872,21 @@ ColumnLayout {
                         : "Saved drafts and completed agent results will appear here."
                 }
             }
-            GridLayout {
+            Grid {
                 id: libraryGrid
+                ContentFade { surface: libraryGrid; trigger: studio.libraryFilter }
+                readonly property int cardHeight: 142
+                onPositioningComplete: if (studio.revealPending) Qt.callLater(studio.revealLibraryRow)
+                readonly property int remaining: !studio.more && studio.library.length > libraryGrid.columns
+                    ? studio.library.length - libraryGrid.columns + 1 : 0
+                readonly property int cardWidth: Math.max(1, Math.floor((libraryGrid.width - libraryGrid.spacing * (libraryGrid.columns - 1)) / libraryGrid.columns))
                 Layout.fillWidth: true
                 columns: scroll.availableWidth >= 950 ? 5 : scroll.availableWidth >= 740 ? 4 : 3
-                columnSpacing: 10
-                rowSpacing: 10
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: 1
+                spacing: 10
                 Repeater {
-                    model: studio.more ? studio.library : studio.library.slice(0, libraryGrid.columns)
+                    model: libraryGrid.remaining ? studio.library.slice(0, libraryGrid.columns - 1) : studio.library
                     WorkshopCard {
                         required property var modelData
                         required property int index
@@ -819,8 +895,9 @@ ColumnLayout {
                             [modelData.wallpaper, modelData.published].includes(studio.current.wallpaper)
                         readonly property string title: studio.draftName(modelData)
                         objectName: themeIndex >= 0 ? "theme-wallpaper-" + themeIndex : "creation-" + index
-                        Layout.preferredWidth: Math.floor((scroll.availableWidth - 12 - 10 * (libraryGrid.columns - 1)) / libraryGrid.columns)
-                        Layout.preferredHeight: 142
+                        opacity: studio.more && index >= libraryGrid.columns - 1 ? studio.extraOpacity : 1
+                        width: libraryGrid.cardWidth
+                        height: libraryGrid.cardHeight
                         processing: !!modelData.processing
                         removable: !processing && (themeIndex < 0 || studio.backgrounds.length > 1)
                         onDeleteRequested: studio.confirmDelete(modelData, title)
@@ -829,7 +906,7 @@ ColumnLayout {
                         asset: modelData
                         text: (applied ? "✓  " : studio.wallpaper && themeIndex < 0 && !processing ? "Draft  ·  " : "") + title
                         selected: !processing && (modelData.id ? studio.selected.id === modelData.id : studio.selected.wallpaper === modelData.wallpaper)
-                        enabled: !studio.busy && !processing
+                        enabled: !studio.busy && !processing && !studio.collapsing
                         onHoveredChanged: {
                             if (hovered && enabled) {
                                 hoverReturn.stop()
@@ -838,6 +915,31 @@ ColumnLayout {
                                        && studio.hoveredAsset.wallpaper === modelData.wallpaper) hoverReturn.restart()
                         }
                         onClicked: studio.choose(applied && modelData.native ? {} : modelData)
+                    }
+                }
+                Chip {
+                    visible: libraryGrid.remaining > 0
+                    width: libraryGrid.cardWidth
+                    height: libraryGrid.cardHeight
+                    text: "View all"
+                    Accessible.name: "View all, " + libraryGrid.remaining + " more"
+                    onClicked: studio.toggleGallery()
+                    contentItem: Item {}
+                    Column {
+                        spacing: 6
+                        anchors.centerIn: parent
+                        Label {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: "+" + libraryGrid.remaining
+                            font.pixelSize: 28
+                            font.bold: true
+                            color: theme.accent
+                        }
+                        Label {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: "View all"
+                            color: StudioStyle.dim
+                        }
                     }
                 }
             }
@@ -916,6 +1018,8 @@ ColumnLayout {
             Layout.minimumWidth: 0
             Layout.preferredWidth: 0
             maximumLineCount: 1
+            id: workshopStatus
+            ContentFade { surface: workshopStatus; trigger: workshopStatus.text }
             ToolTip.visible: truncated && noticeHover.hovered
             ToolTip.text: text
             HoverHandler { id: noticeHover }

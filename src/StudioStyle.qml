@@ -2,6 +2,13 @@ pragma Singleton
 import QtQuick
 
 QtObject {
+    readonly property var profiles: backend.motionProfiles
+    readonly property var scrollIn: profiles.workspacesIn ?? profiles.workspaces ?? profiles.global
+    readonly property var scrollOut: profiles.workspacesOut ?? profiles.workspaces ?? profiles.global
+    readonly property var move: profiles.windowsMove ?? profiles.windows ?? profiles.global
+    readonly property var fade: profiles.fadeSwitch ?? profiles.fade ?? profiles.global
+    readonly property var popupIn: profiles.layersIn ?? profiles.layers ?? profiles.global
+    readonly property var popupOut: profiles.layersOut ?? profiles.layers ?? profiles.global
     readonly property color panel: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.055))
     readonly property color line: Qt.alpha(theme.foreground, 0.14)
     readonly property color dim: Qt.alpha(theme.foreground, 0.68)

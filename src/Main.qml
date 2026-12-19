@@ -184,7 +184,6 @@ ApplicationWindow {
             return;
         widgetIndex = source;
         moveWidget(widgetZone, target);
-        Qt.callLater(() => barWidgets.positionViewAtIndex(widgetIndex, ListView.Contain));
     }
     function moveWidget(zone, destination) {
         if (!selectedWidget || saving)
@@ -193,6 +192,7 @@ ApplicationWindow {
         edit({"bar.layout": JSON.stringify(next)});
         widgetZone = zone;
         widgetIndex = Math.min(destination, Bar.entries(next, zone).length - 1);
+        Qt.callLater(barWidgets.revealSelection);
     }
     function setPreferences(next) {
         const problem = backend.write("preferences", next);
@@ -1676,6 +1676,7 @@ ApplicationWindow {
                         onClicked: win.page = modelData
                         background: Rectangle {
                             radius: Math.min(6, theme.radius)
+                            Behavior on color { StudioTint {} }
                             color: win.page === navItem.modelData ? Qt.alpha(theme.accent, 0.15) : navItem.hovered ? StudioStyle.line : "transparent"
                         }
                         contentItem: Label {
@@ -1710,6 +1711,7 @@ ApplicationWindow {
         Item { Layout.preferredWidth: win.contentGutter }
         Workshop {
             id: workshop
+            ContentFade { surface: workshop; trigger: workshop.visible }
             lastTool: win.preferences.workshopTool || "wallpaper"
             onToolChosen: tool => win.setPreferences(Object.assign({}, win.preferences, {workshopTool:tool}))
             visible: win.page === Cat.workshopPage
@@ -1721,6 +1723,8 @@ ApplicationWindow {
             locked: win.saving
         }
         ColumnLayout {
+            id: editorPage
+            ContentFade { surface: editorPage; trigger: win.page }
             visible: win.page !== Cat.workshopPage
             Layout.fillHeight: true
             Layout.fillWidth: true
@@ -1878,7 +1882,7 @@ ApplicationWindow {
                     onWidgetReordered: (source, target) => win.reorderWidget(source, target)
                     onWidgetPicked: index => {
                         win.widgetIndex = index;
-                        barWidgets.positionViewAtIndex(index, ListView.Contain);
+                        Qt.callLater(barWidgets.revealSelection);
                     }
                     selectedZone: win.page === Cat.widgetsPage ? win.widgetZone : ""
                     accent: theme.accent
@@ -2010,6 +2014,8 @@ ApplicationWindow {
                 }
             }
             ColumnLayout {
+                id: galleryPanel
+                ContentFade { surface: galleryPanel; trigger: win.gallery + "/" + win.exploring }
                 visible: win.gallery
                 Layout.fillHeight: !win.exploring
                 Layout.fillWidth: true
@@ -2124,6 +2130,8 @@ ApplicationWindow {
                 }
                 Flickable {
                     id: componentLibrary
+                    StudioScroll { id: presetScroll; view: componentLibrary }
+                    ContentFade { surface: componentLibrary; trigger: win.presetFilter }
                     objectName: "component-library"
                     visible: !win.exploring
                     Layout.fillWidth: true
@@ -2143,7 +2151,10 @@ ApplicationWindow {
                             id: styleTiles
                             model: !win.gallery || win.exploring ? [] : win.presetFilter === 1 ? win.builtIns
                                 : win.presetFilter === 2 ? win.savedComponents : win.savedComponents.concat(win.builtIns)
-                            onCountChanged: componentLibrary.contentY = 0
+                            onCountChanged: {
+                                presetScroll.stop()
+                                componentLibrary.contentY = 0
+                            }
                             PreviewChip {
                                 id: styleTile
                                 required property var modelData
@@ -2159,10 +2170,7 @@ ApplicationWindow {
                                 chosen: win.previewTile ? win.previewTile === styleTile : Cat.matches(win.cfg, win.componentValues(modelData))
                                 onClicked: win.loadComponent(modelData)
                                 onActiveFocusChanged: {
-                                    if (!activeFocus) return;
-                                    if (y < componentLibrary.contentY) componentLibrary.contentY = y;
-                                    else if (y + height > componentLibrary.contentY + componentLibrary.height)
-                                        componentLibrary.contentY = y + height - componentLibrary.height;
+                                    if (activeFocus) presetScroll.contain(y, height);
                                 }
                                 contentItem: ColumnLayout {
                                     objectName: styleTile.builtin ? "default-component-" + styleTile.modelData.builtIn
@@ -2317,6 +2325,8 @@ ApplicationWindow {
                 color: StudioStyle.line
             }
             ColumnLayout {
+                id: colorPanel
+                ContentFade { surface: colorPanel; trigger: win.gallery }
                 visible: win.page === 4 && !win.gallery
                 enabled: !win.saving
                 Layout.fillWidth: true
@@ -2495,6 +2505,8 @@ ApplicationWindow {
                 }
                 RowLayout {
                     Layout.fillWidth: true
+                    id: widgetPanel
+                    ContentFade { surface: widgetPanel; trigger: win.widgetZone }
                     Layout.fillHeight: true
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -2506,6 +2518,13 @@ ApplicationWindow {
                         }
                         ReorderView {
                             id: barWidgets
+                            readonly property int rowHeight: 35
+                            StudioScroll { id: widgetScroll; view: barWidgets }
+                            onHeldChanged: if (held) widgetScroll.stop()
+                            function revealSelection() {
+                                if (visible && !held && win.widgetIndex >= 0)
+                                    widgetScroll.contain(originY + win.widgetIndex * rowHeight, rowHeight)
+                            }
                             reorderEnabled: win.canReorder
                             onReordered: (source, target) => win.reorderWidget(source, target)
                             Layout.fillWidth: true
@@ -2517,7 +2536,7 @@ ApplicationWindow {
                                 required property var modelData
                                 required property int index
                                 width: ListView.view.width
-                                height: 35
+                                height: barWidgets.rowHeight
                                 objectName: "bar-widget-" + index
                                 text: Bar.name(modelData)
                                 highlighted: index === win.widgetIndex || rowHandle.moving
@@ -2652,6 +2671,7 @@ ApplicationWindow {
 
             ListView {
                 id: controls
+                ContentFade { surface: controls; trigger: win.effectGroup + "/" + win.gallery }
                 visible: (win.page < 4 || win.page === Cat.effectsPage) && !win.gallery
                 enabled: !win.saving
                 Layout.fillWidth: true
@@ -2684,12 +2704,15 @@ ApplicationWindow {
                     readonly property var sides: mixed ? value.split(" ").map(Number) : [value, value, value, value]
                     property bool expanded: false
                     height: 54 + (expanded ? sideControls.height : 0)
+                    clip: gap
+                    Behavior on height { enabled: field.gap; StudioMotion {} }
                     Column {
                         id: sideControls
                         y: 54
                         width: parent.width - 88
                         x: 52
-                        visible: field.expanded
+                        visible: field.expanded || field.height > 54
+                        enabled: field.expanded
                         Repeater {
                             model: field.gap ? [qsTr("Top"), qsTr("Right"), qsTr("Bottom"), qsTr("Left")] : []
                             RowLayout {
@@ -2910,6 +2933,7 @@ ApplicationWindow {
                 }
                 Label {
                     id: statusMessage
+                    ContentFade { surface: statusMessage; trigger: statusMessage.text }
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: 0

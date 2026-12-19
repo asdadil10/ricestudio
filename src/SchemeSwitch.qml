@@ -9,6 +9,7 @@ Switch {
         x: control.mirrored ? control.width - width - control.rightPadding : control.leftPadding
         y: (control.height - height) / 2
         radius: height / 2
+        Behavior on color { StudioTint {} }
         color: control.checked ? theme.accent : Qt.tint(theme.background, Qt.alpha(theme.accent, 0.12))
         border.width: control.visualFocus ? 2 : 1
         border.color: control.visualFocus ? theme.foreground : control.checked ? theme.accent : StudioStyle.dim
@@ -22,7 +23,7 @@ Switch {
             color: control.checked ? theme.accentForeground : theme.foreground
             Behavior on x {
                 enabled: !control.down
-                NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+                StudioMotion { profile: StudioStyle.fade }
             }
         }
     }

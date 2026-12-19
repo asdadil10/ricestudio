@@ -4,6 +4,10 @@
         <file alias="Strip.qml">../integration/Strip.qml</file>
         <file>qmldir</file>
         <file>StudioStyle.qml</file>
+        <file>StudioMotion.qml</file>
+        <file>StudioTint.qml</file>
+        <file>StudioScroll.qml</file>
+        <file>ContentFade.qml</file>
         <file>StudioDialog.qml</file>
         <file>StudioComboBox.qml</file>
         <file>StudioIcons.ttf</file>

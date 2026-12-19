@@ -11,6 +11,7 @@ ComboBox {
     bottomInset: 0
     background: Rectangle {
         radius: StudioStyle.controlRadius
+        Behavior on color { StudioTint {} }
         color: control.hovered ? Qt.tint(theme.background, StudioStyle.line) : StudioStyle.panel
         border.color: control.visualFocus || control.down ? theme.accent : StudioStyle.line
     }

@@ -6,6 +6,7 @@
 class QFileSystemWatcher;
 class Backend : public QObject {
   Q_OBJECT
+  Q_PROPERTY(QVariantMap motionProfiles MEMBER motionProfiles NOTIFY motionProfilesChanged)
   Q_PROPERTY(QVariantMap desktopStatus MEMBER desktopStatus NOTIFY
                  desktopStatusChanged)
 public:
@@ -38,6 +39,7 @@ signals:
   void workshopFinished(QVariantMap data);
   void workshopChanged();
   void desktopStatusChanged();
+  void motionProfilesChanged();
   void geometryRead(QVariantMap values);
   void themeFinished(QString error, QString details);
 
@@ -64,6 +66,8 @@ private:
   QVariantMap desktopStatus;
   QPointer<QProcess> themeProcess;
   void reloadHyprland();
+  QVariantMap motionProfiles;
+  void refreshMotion(unsigned revision);
   unsigned geometryRevision = 0;
   unsigned desktopRevision = 0;
   QString command;

@@ -12,6 +12,7 @@ Item {
         height: 10
         rotation: 45
         antialiasing: true
+        Behavior on color { StudioTint {} }
         color: indicator.pinned ? theme.accent : "transparent"
         border.color: indicator.pinned ? theme.accent : theme.foreground
         border.width: 1.5

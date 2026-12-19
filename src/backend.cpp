@@ -716,12 +716,71 @@ QStringList Backend::geometryOwnership() const {
   return result;
 }
 
+// The batch returns one JSON object followed by the animation and curve arrays.
+static QVariantMap readMotion(const QByteArray &reply) {
+  const auto split = reply.indexOf('[');
+  if (split < 0)
+    return {};
+  const auto option = QJsonDocument::fromJson(reply.left(split)).object();
+  if (!option["bool"].toBool(option["int"].toInt() != 0))
+    return {};
+  const auto data = QJsonDocument::fromJson(reply.mid(split)).array();
+  if (data.size() != 2)
+    return {};
+  QMap<QString, QVariantList> curves;
+  for (const auto &value : data[1].toArray()) {
+    const auto curve = value.toObject();
+    if (curve["X0"].isDouble() && curve["Y0"].isDouble() &&
+        curve["X1"].isDouble() && curve["Y1"].isDouble())
+      curves.insert(curve["name"].toString(), {curve["X0"].toDouble(), curve["Y0"].toDouble(),
+                                              curve["X1"].toDouble(), curve["Y1"].toDouble(), 1., 1.});
+  }
+  QVariantMap profiles;
+  for (const auto &value : data[0].toArray()) {
+    const auto leaf = value.toObject();
+    if (!leaf["overridden"].toBool())
+      continue;
+    const auto points = curves.value(leaf["bezier"].toString());
+    const auto duration = qRound(leaf["speed"].toDouble() * 100);
+    // An explicitly disabled leaf must not inherit motion from its parent.
+    QVariantMap profile;
+    if (leaf["enabled"].toBool() && duration > 0 && !points.isEmpty())
+      profile = {{"duration", duration}, {"points", points}};
+    profiles.insert(leaf["name"].toString(), profile);
+  }
+  return profiles;
+}
+
+void Backend::refreshMotion(unsigned revision) {
+  auto *query = new QProcess(this);
+  const auto finish = [this, query, revision](bool ok) {
+    query->deleteLater();
+    if (revision != geometryRevision)
+      return;
+    const auto profiles = ok ? readMotion(query->readAllStandardOutput()) : QVariantMap{};
+    if (motionProfiles != profiles) {
+      motionProfiles = profiles;
+      emit motionProfilesChanged();
+    }
+  };
+  connect(query, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+    finish(code == 0 && status == QProcess::NormalExit);
+  });
+  connect(query, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+    if (error == QProcess::FailedToStart)
+      finish(false);
+  });
+  QTimer::singleShot(750, query, &QProcess::kill);
+  query->start("hyprctl", {"--batch", "j/getoption animations:enabled ; j/animations"});
+}
+
 void Backend::refreshGeometry() {
   if (base != QDir::homePath() + "/.config" ||
       qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE") ||
       qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT"))
     return;
   const auto revision = ++geometryRevision;
+  refreshMotion(revision);
   struct Batch { QVariantMap values; qsizetype remaining = geometryOptions.size(); };
   auto batch = std::make_shared<Batch>();
   for (auto it = geometryOptions.cbegin(); it != geometryOptions.cend(); ++it) {

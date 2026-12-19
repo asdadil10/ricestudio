@@ -43,13 +43,23 @@ Rectangle {
     Loader {
         id: hoverPlayer
         anchors.fill: parent
-        active: preview.visible && preview.hoverPlayback && preview.hasMedia
-        source: "WorkshopVideo.qml"
-        onLoaded: {
-            item.singlePlay = Qt.binding(() => !preview.video)
-            item.autoPlay = true
-            item.source = Qt.binding(() => preview.video ? preview.url : preview.intro)
+        readonly property var hovered: preview.visible && preview.hoverPlayback && preview.hasMedia
+            ? preview.asset : null
+        // Adjacent animated cards keep the hover state active. Give each
+        // card a fresh player, even when two cards share the same clip.
+        onHoveredChanged: {
+            if (item) item.stop()
+            source = ""
+            if (hovered) Qt.callLater(startHover)
         }
+        function startHover() {
+            if (!hovered || item) return
+            setSource("WorkshopVideo.qml", {
+                singlePlay: !preview.video,
+                source: preview.video ? preview.url : preview.intro
+            })
+        }
+        onLoaded: item.play()
     }
     Loader {
         id: player

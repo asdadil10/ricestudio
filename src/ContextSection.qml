@@ -79,10 +79,15 @@ ColumnLayout {
         }
     }
     Label {
-        visible: section.expanded
+        property real reveal: section.expanded ? 1 : 0
+        Behavior on reveal { StudioMotion {} }
+        visible: section.expanded || reveal > 0
+        clip: true
+        Layout.minimumHeight: 0
+        Layout.preferredHeight: implicitHeight * reveal
         Layout.fillWidth: true
         Layout.leftMargin: 12
-        Layout.bottomMargin: 8
+        Layout.bottomMargin: 8 * reveal
         wrapMode: Text.WrapAnywhere
         textFormat: Text.PlainText
         font.family: "monospace"

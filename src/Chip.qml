@@ -14,6 +14,7 @@ Button {
     bottomInset: 0
     background: Rectangle {
         radius: StudioStyle.controlRadius
+        Behavior on color { StudioTint {} }
         color: chip.primary && chip.enabled ? theme.accent : chip.chosen ? StudioStyle.selected : chip.hovered ? Qt.tint(theme.background, StudioStyle.line) : StudioStyle.panel
         border.width: chip.visualFocus && chip.chosen ? 2 : 1
         border.color: chip.chosen || chip.visualFocus ? theme.accent : StudioStyle.line

@@ -16,7 +16,7 @@ MouseArea {
     pressAndHoldInterval: 320
     Behavior on offset {
         enabled: !!handle.view.held && !handle.moving
-        NumberAnimation { duration: 125; easing.type: Easing.OutCubic }
+        StudioMotion {}
     }
     function begin() {
         if (dragged || view.held) return;
