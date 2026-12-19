@@ -14,6 +14,7 @@ Rectangle {
     readonly property string url: asset.wallpaper || ""
     readonly property string intro: asset.intro || ""
     property bool playIntro: false
+    property bool hoverPlayback: false
     property bool linked: false
     readonly property bool hasMedia: kind === "wallpaper" && !small && (video || !!intro)
     readonly property var playback: player.item
@@ -29,7 +30,7 @@ Rectangle {
     radius: StudioStyle.controlRadius
     clip: true
     Image {
-        visible: !player.item?.hasFrame
+        visible: !player.item?.hasFrame && !hoverPlayer.item?.hasFrame
         anchors.fill: parent
         source: (preview.setView || preview.kind === "wallpaper") ?
             (preview.video ? preview.asset.still || "" : preview.url && preview.asset.revision ? preview.url + "#" + preview.asset.revision : preview.url) : ""
@@ -38,10 +39,22 @@ Rectangle {
         asynchronous: true
         autoTransform: true
     }
+    // Keep transient playback independent of manual playback and Compare.
+    Loader {
+        id: hoverPlayer
+        anchors.fill: parent
+        active: preview.visible && preview.hoverPlayback && preview.hasMedia
+        source: "WorkshopVideo.qml"
+        onLoaded: {
+            item.singlePlay = Qt.binding(() => !preview.video)
+            item.autoPlay = true
+            item.source = Qt.binding(() => preview.video ? preview.url : preview.intro)
+        }
+    }
     Loader {
         id: player
         anchors.fill: parent
-        active: preview.visible && preview.hasMedia && (preview.video || preview.playIntro || preview.linked)
+        active: preview.visible && !preview.hoverPlayback && preview.hasMedia && (preview.video || preview.playIntro || preview.linked)
         source: "WorkshopVideo.qml"
         onLoaded: {
             item.singlePlay = Qt.binding(() => !preview.video)
@@ -55,7 +68,7 @@ Rectangle {
     }
     Label {
         anchors.centerIn: parent
-        visible: preview.kind === "wallpaper" && (!preview.url || (preview.video && !preview.asset.still && !player.item?.isPlaying))
+        visible: preview.kind === "wallpaper" && (!preview.url || (preview.video && !preview.asset.still && !player.item?.isPlaying && !hoverPlayer.item?.isPlaying))
         text: preview.video ? "Video wallpaper" : "Choose a wallpaper"
         color: preview.draft["bar.text"] || theme.foreground
         font.pixelSize: 12
@@ -64,7 +77,7 @@ Rectangle {
         anchors.bottom: parent.bottom
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.margins: 8
-        visible: !preview.linked && preview.hasMedia
+        visible: !preview.hoverPlayback && !preview.linked && preview.hasMedia
         enabled: !player.active || (!!player.item && !player.item.failed)
         text: !enabled ? "Playback unavailable · check Qt Multimedia and codecs"
             : preview.intro ? (preview.playIntro ? "Stop intro" : "Preview intro")

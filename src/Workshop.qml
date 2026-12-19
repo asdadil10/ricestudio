@@ -541,6 +541,7 @@ ColumnLayout {
                                     Layout.fillHeight: true
                                     kind: studio.kind
                                     draft: studio.draft
+                                    hoverPlayback: studio.wallpaper && !!studio.hoveredAsset
                                     asset: studio.hoveredAsset || studio.preview
                                 }
                                 ArtworkCanvas {
