@@ -412,7 +412,14 @@ ApplicationWindow {
     function replayPreview() {
         if (page === 3 && previewTile) windowSpecimen.replay();
     }
+    // Bridge the space between tiles without delaying entry or keyboard previews.
+    Timer {
+        id: hoverReturn
+        interval: 140
+        onTriggered: win.previewTile = null
+    }
     onPreviewTileChanged: {
+        hoverReturn.stop();
         if (!ready) return;
         if (previewTile) keyboardCompare = false;
         if (page === 3) {
@@ -445,18 +452,22 @@ ApplicationWindow {
             const origin = win.previewTile?.tiles === tiles ? win.previewTile.index : index;
             const next = tiles.itemAt(Math.max(0, Math.min(tiles.count - 1, origin + delta)));
             if (!next) return;
+            hoverReturn.stop();
             next.forceActiveFocus(Qt.TabFocusReason);
             if (win.exploring) win.chooseTile(next.index);
             else win.previewTile = next;
         }
         onHoveredChanged: {
             if (hovered && visible) {
+                hoverReturn.stop();
                 if (win.gallery || !(win.activeFocusItem instanceof TextInput))
                     forceActiveFocus(Qt.MouseFocusReason);
                 win.previewTile = tile;
-            } else if (win.previewTile === tile) win.previewTile = null;
+            } else if (win.previewTile === tile && visible) {
+                hoverReturn.restart();
+            }
         }
-        onActiveFocusChanged: if (!activeFocus && !hovered && win.previewTile === tile) win.previewTile = null
+        onActiveFocusChanged: if (!activeFocus && !hovered && !hoverReturn.running && win.previewTile === tile) win.previewTile = null
         onVisibleChanged: if (!visible && win.previewTile === tile) win.previewTile = null
         Keys.onLeftPressed: move(-1)
         Keys.onRightPressed: move(1)
@@ -1106,7 +1117,7 @@ ApplicationWindow {
         title: "Keyboard"
         standardButtons: Dialog.Ok
         Label {
-            text: "Workshop    Ctrl + 1–5 cards, Ctrl + B brief, Esc back\nCtrl + J    Component variations\nArrows    Preview presets and variations\nEnter    Choose the highlighted option\nC    Toggle compare\nCtrl + P    Color schemes\nCtrl + G    All presets\nCtrl + L    Saved looks\nSpace    Preview next state\nCtrl + ↑ / ↓    Change component\nCtrl + Z    Undo\nCtrl + Shift + Z    Redo\nCtrl + S    Apply all\nCtrl + Q    Close"
+            text: "Workshop    Ctrl + 1–5 tools, Ctrl + B brief, Esc collapse library\nCtrl + J    Component variations\nArrows    Preview presets and variations\nEnter    Choose the highlighted option\nC    Toggle compare\nCtrl + P    Color schemes\nCtrl + G    All presets\nCtrl + L    Saved looks\nSpace    Preview next state\nCtrl + ↑ / ↓    Change component\nCtrl + Z    Undo\nCtrl + Shift + Z    Redo\nCtrl + S    Apply all\nCtrl + Q    Close"
             lineHeight: 1.6
         }
     }
@@ -1699,6 +1710,8 @@ ApplicationWindow {
         Item { Layout.preferredWidth: win.contentGutter }
         Workshop {
             id: workshop
+            lastTool: win.preferences.workshopTool || "wallpaper"
+            onToolChosen: tool => win.setPreferences(Object.assign({}, win.preferences, {workshopTool:tool}))
             visible: win.page === Cat.workshopPage
             Layout.fillHeight: true
             Layout.fillWidth: true
@@ -1744,6 +1757,17 @@ ApplicationWindow {
                 }
                 Chip {
                     objectName: "change-summary"
+                    // Reserve the widest localized state so Undo and Redo stay put.
+                    FontMetrics {
+                        id: summaryMetrics
+                        font.pixelSize: StudioStyle.controlFontSize
+                        font.bold: true
+                    }
+                    implicitWidth: leftPadding + rightPadding + Math.ceil(Math.max(
+                        summaryMetrics.advanceWidth(qsTr("%n unsaved changes", "", 888)),
+                        summaryMetrics.advanceWidth(qsTr("%n unsaved changes", "", 1)),
+                        summaryMetrics.advanceWidth(qsTr("Reload failed")),
+                        summaryMetrics.advanceWidth(qsTr("Saved"))))
                     text: win.dirty ? qsTr("%n unsaved changes", "", win.changedFields.length)
                         : win.reloadFailed ? qsTr("Reload failed") : qsTr("Saved")
                     chosen: win.dirty
@@ -1759,29 +1783,15 @@ ApplicationWindow {
                 }
                 Chip {
                     objectName: "apply-all"
+                    FontMetrics { id: applyMetrics; font.pixelSize: StudioStyle.controlFontSize }
+                    implicitWidth: leftPadding + rightPadding + Math.ceil(Math.max(
+                        applyMetrics.advanceWidth(qsTr("Apply all")),
+                        applyMetrics.advanceWidth(qsTr("Retry reload"))))
                     readonly property bool retry: win.reloadFailed && !win.dirty
                     text: retry ? qsTr("Retry reload") : qsTr("Apply all")
                     primary: true
                     enabled: (!win.saving || win.action === "preview") && (win.dirty || retry) && !win.savePending
                     onClicked: retry ? backend.retryReload() : win.save()
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                visible: win.pendingSystemValue || !!win.geometryStatus || !!win.conflictPaths || !!win.error || win.reloadFailed || !!win.saving || !!win.notice || win.reloading
-                Label {
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                    color: win.conflictPaths || win.error || win.reloadFailed ? theme.colors.red : StudioStyle.dim
-                    text: win.conflictPaths ? qsTr("External changes detected. Desktop updates paused.") : win.error || (win.reloadFailed ? qsTr("Settings written. Hyprland reload failed.")
-                        : win.saving ? qsTr("Refreshing theme…") : win.reloading ? qsTr("Reloading Hyprland…")
-                        : win.pendingSystemValue ? qsTr("Preview or apply to read the system value.")
-                        : win.notice || win.geometryStatus)
-                }
-                Chip {
-                    objectName: "review-preview"
-                    text: win.conflictPaths ? qsTr("Review changes") : win.saving ? qsTr("Cancel refresh") : qsTr("Details")
-                    onClicked: win.conflictPaths ? win.reviewPreview() : win.saving ? backend.cancelTheme() : desktopReport.open()
                 }
             }
             Rectangle {
@@ -2883,16 +2893,46 @@ ApplicationWindow {
                 }
             }
             Item { Layout.fillHeight: win.page === 4 && !win.gallery }
-            Chip {
-                objectName: "reset-tab"
-                Layout.alignment: Qt.AlignLeft | Qt.AlignBottom
-                visible: !win.gallery
-                text: qsTr("Reset tab")
-                enabled: win.tabChanges.length > 0 && !win.saving
-                ToolTip.visible: hovered || visualFocus
-                ToolTip.text: qsTr("Restore saved settings for %1").arg(Cat.pages[win.page])
-                Accessible.description: ToolTip.text
-                onClicked: win.restoreChanges(win.tabChanges)
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.minimumHeight: StudioStyle.controlHeight
+                Layout.maximumHeight: StudioStyle.controlHeight
+                spacing: 12
+                Chip {
+                    objectName: "reset-tab"
+                    visible: !win.gallery
+                    text: qsTr("Reset tab")
+                    enabled: win.tabChanges.length > 0 && !win.saving
+                    ToolTip.visible: hovered || visualFocus
+                    ToolTip.text: qsTr("Restore saved settings for %1").arg(Cat.pages[win.page])
+                    Accessible.description: ToolTip.text
+                    onClicked: win.restoreChanges(win.tabChanges)
+                }
+                Label {
+                    id: statusMessage
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    textFormat: Text.PlainText
+                    maximumLineCount: 1
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignRight
+                    ToolTip.visible: truncated && messageHover.hovered
+                    ToolTip.text: text
+                    HoverHandler { id: messageHover }
+                    readonly property bool active: win.pendingSystemValue || !!win.geometryStatus || !!win.conflictPaths || !!win.error || win.reloadFailed || !!win.saving || !!win.notice || win.reloading
+                    color: win.conflictPaths || win.error || win.reloadFailed ? theme.colors.red : StudioStyle.dim
+                    text: win.conflictPaths ? qsTr("External changes detected. Desktop updates paused.") : win.error || (win.reloadFailed ? qsTr("Settings written. Hyprland reload failed.")
+                        : win.saving ? qsTr("Refreshing theme…") : win.reloading ? qsTr("Reloading Hyprland…")
+                        : win.pendingSystemValue ? qsTr("Preview or apply to read the system value.")
+                        : win.notice || win.geometryStatus)
+                }
+                Chip {
+                    objectName: "review-preview"
+                    visible: statusMessage.active
+                    text: win.conflictPaths ? qsTr("Review changes") : win.saving ? qsTr("Cancel refresh") : qsTr("Details")
+                    onClicked: win.conflictPaths ? win.reviewPreview() : win.saving ? backend.cancelTheme() : desktopReport.open()
+                }
             }
         }
         Item { Layout.preferredWidth: win.contentGutter }

@@ -8,8 +8,8 @@ import qs.Commons as C
 BarWidget {
     id: root
     moduleName: "adil.ricestudio"
-    implicitWidth: strip.implicitWidth
-    implicitHeight: barSize
+    implicitWidth: vertical ? barSize : strip.implicitWidth
+    implicitHeight: vertical ? strip.implicitWidth : barSize
     readonly property var displayScreen: root.QsWindow.window ? root.QsWindow.window.screen : null
     readonly property var mon: displayScreen ? Hyprland.monitorFor(displayScreen) : Hyprland.focusedMonitor
     readonly property var ws: mon ? mon.activeWorkspace : null
@@ -47,7 +47,10 @@ BarWidget {
     Strip {
         id: strip
         anchors.centerIn: parent
+        width: implicitWidth
         height: root.barSize
+        rotation: root.vertical ? 90 : 0
+        uprightLabels: root.vertical
         current: root.current
         ice: root.ice
         ink: C.Color.bar.background

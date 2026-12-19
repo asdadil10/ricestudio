@@ -3,6 +3,7 @@ import QtQuick
 Item {
     id: strip
     required property var cfg
+    property bool uprightLabels: false
     property int current: 0
     property var occupied: [1, 3]
     property color ice: "#96d9de"
@@ -25,7 +26,7 @@ Item {
         return b > 0.179 ? "#000000" : "#ffffff";
     }
     readonly property int step: val("cell", 40) + val("gap", 10)
-    readonly property int h: Math.min(height - 4, val("height", 18))
+    readonly property int h: Math.min(height - (uprightLabels ? 6 : 4), val("height", 18))
     readonly property color accent: val("accent", "Theme") === "Theme" ? ice : cfg.accent
     readonly property int speed: val("speed", 245) * motion
     implicitWidth: step * 5 + 2
@@ -99,6 +100,14 @@ Item {
                     }
                     Text {
                         anchors.centerIn: parent
+                        // The live side bar rotates the strip around its center.
+                        rotation: strip.uprightLabels ? -90 : 0
+                        width: strip.uprightLabels ? Math.max(1, parent.height - 2 * parent.border.width) : implicitWidth
+                        height: strip.uprightLabels ? Math.max(1, parent.width - 2 * parent.border.width) : implicitHeight
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        fontSizeMode: strip.uprightLabels ? Text.Fit : Text.FixedSize
+                        minimumPixelSize: 5
                         readonly property string format: strip.val("label", "01")
                         text: format === "I" ? ["I", "II", "III", "IV", "V"][stop.index] : format === "A" ? String.fromCharCode(65 + stop.index) : format === "Dot" ? "●" : String(stop.index + 1).padStart(format === "01" ? 2 : 1, "0")
                         color: stop.kind === "Fill" ? strip.readable(strip.ink, stop.tone) : strip.readable(stop.tone, strip.ink)

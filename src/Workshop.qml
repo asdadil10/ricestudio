@@ -17,7 +17,10 @@ ColumnLayout {
         ["about", "About", "Emblems  ·  54 × 26"],
         ["font", "Fonts", "Compare type and symbols"],
         ["matching-set", "Matching set", "Bring all four together"]]
-    property int section: -1
+    required property string lastTool
+    signal toolChosen(string tool)
+    property int section: 0
+    Component.onCompleted: section = Math.max(0, cards.findIndex(c => c[0] === lastTool))
     readonly property string kind: cards[section]?.[0] || ""
     readonly property string heading: cards[section]?.[1] || "Workshop"
     readonly property bool art: section === 1 || section === 2
@@ -33,7 +36,16 @@ ColumnLayout {
     readonly property string themeName: (inventory.themeSlug || "Current desktop").split("-")
         .map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(" ")
     readonly property string themeLabel: themeName + (editedWallpapers ? "  ·  Edited" : "")
-    property bool allBackgrounds: false
+    property int libraryFilter: 0
+    property var hoveredAsset: null
+    Timer { id: hoverReturn; interval: 140; onTriggered: studio.hoveredAsset = null }
+    function clearHover() {
+        hoverReturn.stop()
+        hoveredAsset = null
+    }
+    onLibraryFilterChanged: clearHover()
+    onMoreChanged: clearHover()
+    onInventoryChanged: clearHover()
     readonly property string themeKey: (paletteInfo.slug || "") + "/" + (paletteInfo.generation || "")
     onThemeKeyChanged: if (visible) themeRefresh.restart()
     Timer { id: themeRefresh; interval: 160; onTriggered: studio.scan() }
@@ -70,9 +82,11 @@ ColumnLayout {
         return item
     }
     property string processingName
-    readonly property var galleryItems: {
-        const items = more ? recent : recent.slice(0, processingName ? 3 : 4)
-        return processingName ? [{processing:true, name:processingName}].concat(items) : items
+    readonly property var library: {
+        const drafts = processingName ? [{processing:true, name:processingName}].concat(recent) : recent
+        if (!wallpaper || libraryFilter === 2) return drafts
+        if (libraryFilter === 1) return wallpaperTiles
+        return drafts.concat(wallpaperTiles)
     }
     function draftName(item) {
         if (item.name) return item.name
@@ -142,6 +156,7 @@ ColumnLayout {
         if (args.op !== "scan") notice = ""
         if (["save", "recolor", "import"].includes(args.op)) {
             more = false
+            libraryFilter = 0
             processingName = args.name
             Qt.callLater(() => {
                 if (processingName) scroll.contentItem.contentY = Math.max(0, scroll.contentHeight - scroll.availableHeight)
@@ -166,6 +181,7 @@ ColumnLayout {
         onTriggered: studio.scan()
     }
     function choose(item) {
+        clearHover()
         selected = item
         useStill = false
         choices = setView ? cards.slice(0,4).map(c => c[0]) : [kind]
@@ -180,17 +196,19 @@ ColumnLayout {
         scroll.contentItem.contentY = 0
     }
     function openCard(i) {
-        if (scanning && i >= 0) {
+        if (scanning) {
             pendingCard = i
             return
         }
+        if (section === i) return
         section = i
+        toolChosen(kind)
+        libraryFilter = 0
         notice = ""
         choose({})
     }
     function toggleGallery() {
-        if (wallpaper) allBackgrounds = !allBackgrounds
-        else if (section >= 0) more = !more
+        if (library.length > libraryGrid.columns) more = !more
     }
     function saveArt(both) {
         const assets = both ? {screensaver:editor.text, about:editor.text} : {[kind]:editor.text}
@@ -204,7 +222,7 @@ ColumnLayout {
         }
         run({op:"save", collection:true, assets:assets})
     }
-    onVisibleChanged: scan()
+    onVisibleChanged: visible ? scan() : clearHover()
     Connections {
         target: backend
         function onWorkshopChanged() { studio.scan() }
@@ -227,7 +245,8 @@ ColumnLayout {
             const old = studio.current
             studio.inventory = response
             if (changedTheme) {
-                studio.allBackgrounds = false
+                studio.libraryFilter = 0
+                studio.more = false
                 studio.archivedId = ""
                 if (studio.wallpaper) {
                     studio.deletedId = ""
@@ -240,13 +259,14 @@ ColumnLayout {
             if (studio.art && !studio.selected.id && editor.text === old[studio.kind] && old[studio.kind] !== studio.current[studio.kind])
                 editor.load(studio.current[studio.kind] || "")
             if (studio.section === 3 && studio.baseFont === old.font) studio.baseFont = studio.current.font || ""
+            if (previousCount < 0 && !studio.selected.id) studio.choose({})
             if (studio.pendingCard >= 0) {
                 studio.openCard(studio.pendingCard)
                 studio.pendingCard = -1
             }
             if (studio.pendingBrief) {
                 studio.pendingBrief = false
-                if (studio.visible && studio.section >= 0) brief.begin(false)
+                if (studio.visible) brief.begin(false)
             }
             if (response.message) studio.notice = response.message
             else if (response.warning) studio.notice = response.warning
@@ -283,7 +303,7 @@ ColumnLayout {
         target: Qt.application
         function onStateChanged() { if (Qt.application.state === Qt.ApplicationActive) studio.scan() }
     }
-    Shortcut { sequence: "Escape"; enabled: studio.visible && !studio.busy && studio.section >= 0 && !naming.visible && !brief.visible && !restoreDialog.visible && !originalsDialog.visible && !conversion.visible && !removeDraft.visible; onActivated: studio.more ? studio.more = false : studio.openCard(-1) }
+    Shortcut { sequence: "Escape"; enabled: studio.visible && !studio.busy && studio.more && !naming.visible && !brief.visible && !restoreDialog.visible && !originalsDialog.visible && !conversion.visible && !removeDraft.visible; onActivated: studio.more = false }
     Shortcut { sequence: "Ctrl+1"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(0) }
     Shortcut { sequence: "Ctrl+2"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(1) }
     Shortcut { sequence: "Ctrl+3"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(2) }
@@ -291,7 +311,7 @@ ColumnLayout {
     Shortcut { sequence: "Ctrl+5"; enabled: studio.visible && (!studio.busy || studio.scanning) && !naming.visible && !brief.visible; onActivated: studio.openCard(4) }
     Shortcut {
         sequence: "Ctrl+B"
-        enabled: studio.visible && !naming.visible && !brief.visible && (studio.section >= 0 || studio.pendingCard >= 0) && (!studio.busy || studio.scanning)
+        enabled: studio.visible && !naming.visible && !brief.visible && (!studio.busy || studio.scanning)
         onActivated: {
             if (studio.scanning) studio.pendingBrief = true
             else brief.begin(false)
@@ -332,6 +352,7 @@ ColumnLayout {
             originalsDialog.open()
         }
     }
+    readonly property bool inspector: wallpaper && scroll.availableWidth >= 785 && !comparing
     readonly property bool sideBySide: setView && scroll.width >= 785 && !comparing
     readonly property int panelHeight: sideBySide ? Math.max(410, Math.min(550, scroll.height - 185))
         : art ? Math.max(335, Math.min(565, scroll.height - 185))
@@ -405,108 +426,33 @@ ColumnLayout {
     }
     RowLayout {
         Layout.fillWidth: true
-        Chip { visible: studio.section >= 0; enabled: !studio.busy; text: "‹  Workshop"; onClicked: studio.openCard(-1) }
-        Label { text: studio.heading; font.bold: true; font.pixelSize: 24; Layout.fillWidth: true }
-        Chip { text: "Refresh"; visible: studio.section < 0; enabled: !studio.busy; onClicked: studio.scan() }
-        Chip { text: "Explore ideas"; visible: studio.section >= 0; enabled: !studio.busy; onClicked: brief.begin(true) }
-        Chip { text: "Make with " + studio.agentLabel; primary: true; visible: studio.section >= 0 && !studio.wallpaper; enabled: !studio.busy; onClicked: brief.begin(false) }
+        Label { text: "Workshop"; font.bold: true; font.pixelSize: 22; Layout.fillWidth: true }
+        Chip { text: "Refresh"; enabled: !studio.busy; onClicked: studio.scan() }
+        Chip { text: "Explore ideas"; enabled: !studio.busy; onClicked: brief.begin(true) }
+        Chip { text: "Make with " + studio.agentLabel; primary: true; enabled: !studio.busy; onClicked: brief.begin(false) }
     }
-    Item {
-        id: home
-        visible: studio.section < 0
+    RowLayout {
         Layout.fillWidth: true
-        Layout.fillHeight: true
-        readonly property real panelHeight: Math.min(530, height)
-        ColumnLayout {
-            anchors.left: parent.left
-            anchors.right: tools.left
-            anchors.rightMargin: home.width > 900 ? 32 : 16
-            anchors.verticalCenter: parent.verticalCenter
-            height: home.panelHeight
-            spacing: 12
-            WorkshopPreview {
+        Repeater {
+            model: studio.cards
+            Chip {
+                required property var modelData
+                required property int index
+                objectName: "workshop-" + modelData[0]
                 Layout.fillWidth: true
-                Layout.fillHeight: true
-                asset: studio.current
-                draft: studio.draft
-                kind: "wallpaper"
-                small: true
-                homePreview: true
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Heading {
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    text: studio.themeLabel
-                }
-                Repeater {
-                    model: ["bar.background", "muted", "accent", "bar.text"]
-                    Rectangle {
-                        required property string modelData
-                        width: 18
-                        height: 18
-                        radius: 9
-                        border.color: StudioStyle.line
-                        color: studio.draft[modelData] || theme.foreground
-                    }
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    color: StudioStyle.dim
-                    text: studio.current.font || "System font"
-                }
-                RestoreOriginals { objectName: "home-restore-originals" }
-            }
-        }
-        ColumnLayout {
-            id: tools
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.max(302, Math.min(435, home.width * 0.43))
-            height: home.panelHeight
-            spacing: 10
-            Repeater {
-                model: studio.cards
-                Chip {
-                    id: tool
-                    required property var modelData
-                    required property int index
-                    objectName: "workshop-" + modelData[0]
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredHeight: 1
-                    text: modelData[1]
-                    enabled: !studio.busy || studio.scanning
-                    onClicked: studio.openCard(index)
-                    Keys.onReturnPressed: studio.openCard(index)
-                    contentItem: RowLayout {
-                        spacing: 12
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 4
-                            Heading { text: tool.text }
-                            Label {
-                                Layout.fillWidth: true
-                                elide: Text.ElideRight
-                                color: StudioStyle.dim
-                                text: tool.modelData[2]
-                            }
-                        }
-                        Label { text: "Ctrl+" + (tool.index + 1); color: StudioStyle.dim; font.pixelSize: 12 }
-                        Label { text: "›"; color: theme.accent; font.pixelSize: 22 }
-                    }
-                }
+                Layout.preferredWidth: 1
+                text: modelData[1]
+                chosen: studio.section === index
+                Accessible.selected: chosen
+                ToolTip.visible: hovered
+                ToolTip.text: modelData[2] + "  ·  Ctrl+" + (index + 1)
+                enabled: !studio.busy || studio.scanning
+                onClicked: studio.openCard(index)
             }
         }
     }
     ScrollView {
         id: scroll
-        visible: studio.section >= 0
         Layout.fillHeight: true
         Layout.fillWidth: true
         contentWidth: availableWidth
@@ -524,16 +470,20 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Layout.preferredWidth: 1
                     Layout.preferredHeight: studio.panelHeight
-                    ColumnLayout {
+                    GridLayout {
                         anchors.fill: parent
                         anchors.margins: 14
-                        spacing: 12
+                        columns: studio.inspector ? 2 : 1
+                        columnSpacing: 16
+                        rowSpacing: 12
                         RowLayout {
                             Layout.fillWidth: true
+                            Layout.columnSpan: studio.inspector ? 2 : 1
                             Heading {
-                                Layout.maximumWidth: Math.max(140, scroll.availableWidth - 250)
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                                 elide: Text.ElideRight
-                                text: studio.art ? "Artwork" : studio.selected.native ? studio.selected.name : studio.selected.id ? "Saved preview" : studio.setView ? "Collection preview" : "Current wallpaper"
+                                text: studio.hoveredAsset ? "Preview  ·  " + studio.draftName(studio.hoveredAsset) : studio.art ? "Artwork" : studio.selected.native ? studio.selected.name : studio.selected.id ? "Saved preview" : studio.setView ? "Collection preview" : "Current wallpaper"
                             }
                             Label {
                                 visible: studio.art && !editor.editing
@@ -586,16 +536,16 @@ ColumnLayout {
                                     id: draftPreview
                                     linked: sharedPlayback.comparing
                                     onMediaChanged: if (linked) sharedPlayback.reset()
-                                    visible: !studio.art
+                                    visible: !studio.art || !!studio.hoveredAsset
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
-                                    kind: studio.art ? "" : studio.kind
+                                    kind: studio.kind
                                     draft: studio.draft
-                                    asset: studio.preview
+                                    asset: studio.hoveredAsset || studio.preview
                                 }
                                 ArtworkCanvas {
                                     id: editor
-                                    visible: studio.art
+                                    visible: studio.art && !studio.hoveredAsset
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     draft: studio.draft
@@ -635,28 +585,45 @@ ColumnLayout {
                             elide: Text.ElideRight
                             color: theme.accent
                         }
-                        RowLayout {
+                        GridLayout {
                             visible: studio.wallpaper
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Rectangle { width: 20; height: 20; radius: 5; color: studio.draft["bar.background"]; border.color: StudioStyle.line }
-                            Rectangle { width: 20; height: 20; radius: 5; color: studio.draft.accent }
+                            columns: studio.inspector ? 1 : 4
+                            Layout.fillWidth: !studio.inspector
+                            Layout.preferredWidth: studio.inspector ? 192 : 1
+                            Layout.fillHeight: studio.inspector
+                            rowSpacing: 10
+                            columnSpacing: 10
+                            Heading { visible: studio.inspector; text: "Wallpaper" }
+                            Label {
+                                visible: studio.inspector
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideMiddle
+                                textFormat: Text.PlainText
+                                text: studio.selected.name || studio.backgrounds.find(bg => bg.wallpaper === studio.current.wallpaper)?.name || studio.themeName
+                                color: StudioStyle.dim
+                            }
+                            Label {
+                                visible: studio.inspector
+                                text: studio.preview.intro ? "Startup intro" : /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(studio.preview.wallpaper || "") ? "Video" : "Still image"
+                                color: StudioStyle.dim
+                            }
+                            Item { visible: studio.inspector; Layout.fillHeight: true }
+                            RowLayout {
+                                Rectangle { width: 20; height: 20; radius: 5; color: studio.draft["bar.background"]; border.color: StudioStyle.line }
+                                Rectangle { width: 20; height: 20; radius: 5; color: studio.draft.accent }
+                                Label { visible: studio.inspector; text: "Draft palette"; color: StudioStyle.dim }
+                            }
                             Chip {
+                                Layout.fillWidth: studio.inspector
                                 text: "Recolor to palette"
                                 ToolTip.visible: hovered
                                 ToolTip.text: studio.preview.intro ? "Add the recolored wallpaper and its startup intro to the current theme" : "Add the recolored wallpaper to the current theme"
                                 enabled: !!studio.preview.wallpaper && !studio.busy && !/\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(studio.preview.wallpaper)
                                 onClicked: studio.run({op:"recolor",url:studio.preview.wallpaper,dark:studio.draft["bar.background"],light:studio.draft.accent})
                             }
-                            Item { Layout.fillWidth: true }
-                            Chip { text: "Current"; enabled: studio.canApply && !studio.busy; onClicked: studio.choose({}) }
-                            Chip { text: "Import…"; enabled: !studio.busy; onClicked: picker.open() }
-                            Chip {
-                                text: "Make with " + studio.agentLabel
-                                primary: true
-                                enabled: !studio.busy
-                                onClicked: brief.begin(false)
-                            }
+                            Item { visible: !studio.inspector; Layout.fillWidth: true }
+                            Chip { Layout.fillWidth: studio.inspector; text: "Import…"; enabled: !studio.busy; onClicked: picker.open() }
                         }
                     }
                 }
@@ -748,7 +715,7 @@ ColumnLayout {
                     }
                     FontSpecimen {
                         caption: "Candidate"
-                        family: studio.candidate
+                        family: studio.hoveredAsset?.font || studio.candidate
                         families: studio.inventory.fonts
                         draft: studio.draft
                         size: fontSize.pixels
@@ -758,112 +725,119 @@ ColumnLayout {
                     }
                 }
             }
-            ColumnLayout {
-                visible: studio.wallpaper
+            RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
-                RowLayout {
-                    Heading { text: "Theme wallpapers" }
-                    Label {
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                        color: StudioStyle.dim
-                        text: studio.themeLabel + "  ·  " + studio.wallpaperTiles.length
-                    }
-                    RestoreOriginals { objectName: "restore-originals" }
+                Heading { text: "Library" }
+                Repeater {
+                    model: studio.wallpaper ? ["All", "Theme", "Drafts"] : []
                     Chip {
-                        objectName: "undo-wallpaper"
-                        visible: !!studio.archivedId || !!studio.deletedId
-                        enabled: !studio.busy
-                        text: "Undo delete"
-                        onClicked: studio.run(studio.archivedId ? {op:"recoverWallpaper",id:studio.archivedId}
-                                                               : {op:"undelete",id:studio.deletedId})
-                    }
-                    Chip {
-                        visible: studio.wallpaperTiles.length > themeGrid.columns
-                        text: studio.allBackgrounds ? "Show less" : "View all"
-                        onClicked: studio.allBackgrounds = !studio.allBackgrounds
+                        required property int index
+                        required property string modelData
+                        objectName: "library-filter-" + index
+                        Layout.preferredWidth: 74
+                        text: modelData
+                        chosen: studio.libraryFilter === index
+                        onClicked: { studio.libraryFilter = index; studio.more = false }
                     }
                 }
                 Label {
-                    visible: !studio.wallpaperTiles.length
-                    text: "Import a wallpaper or make one with your agent."
-                    color: StudioStyle.dim
-                }
-                GridLayout {
-                    id: themeGrid
                     Layout.fillWidth: true
-                    columns: scroll.availableWidth >= 950 ? 5 : scroll.availableWidth >= 740 ? 4 : 3
-                    columnSpacing: 10
-                    rowSpacing: 10
-                    Repeater {
-                        model: studio.allBackgrounds ? studio.wallpaperTiles : studio.wallpaperTiles.slice(0, themeGrid.columns)
-                        WorkshopCard {
-                            required property var modelData
-                            required property int index
-                            objectName: "theme-wallpaper-" + index
-                            Layout.preferredWidth: Math.floor((scroll.availableWidth - 12 - 10 * (themeGrid.columns - 1)) / themeGrid.columns)
-                            Layout.preferredHeight: 142
-                            asset: modelData
-                            kind: "wallpaper"
-                            draft: studio.draft
-                            readonly property string title: modelData.name || studio.draftName(modelData)
-                            readonly property bool applied: !!modelData.wallpaper && [modelData.wallpaper,modelData.published || ""].includes(studio.current.wallpaper)
-                            text: (applied ? "✓  " : "") + title
-                            processing: !!modelData.processing
-                            removable: !processing && studio.backgrounds.length > 1
-                            onDeleteRequested: studio.confirmDelete(modelData, title)
-                            selected: !processing && (studio.preview.wallpaper === modelData.wallpaper || studio.preview.wallpaper === modelData.published)
-                            enabled: !studio.busy && !processing
-                            onClicked: studio.choose(applied && modelData.native ? {} : modelData)
-                        }
-                    }
+                    Layout.minimumWidth: 0
+                    elide: Text.ElideRight
+                    color: StudioStyle.dim
+                    text: (studio.wallpaper ? studio.themeLabel + "  ·  " : "") + studio.library.length
                 }
-            }
-            RowLayout {
-                visible: !studio.wallpaper || studio.galleryItems.length > 0
-                Label { text: studio.wallpaper ? "Unapplied drafts" : "Recent creations"; font.bold: true; Layout.fillWidth: true }
-                Chip { objectName: "undo-delete-draft"; visible: !studio.wallpaper && !!studio.deletedId; enabled: !studio.busy; text: "Undo delete"; onClicked: studio.run({op:"undelete", id:studio.deletedId}) }
-                Chip { text: studio.more ? "Show less" : "More…"; visible: studio.recent.length > 4; onClicked: studio.more = !studio.more }
+                Chip {
+                    objectName: studio.wallpaper ? "undo-wallpaper" : "undo-delete-draft"
+                    visible: (studio.wallpaper && !!studio.archivedId) || !!studio.deletedId
+                    enabled: !studio.busy
+                    text: "Undo delete"
+                    onClicked: studio.run(studio.archivedId ? {op:"recoverWallpaper",id:studio.archivedId}
+                                                            : {op:"undelete",id:studio.deletedId})
+                }
+                Chip {
+                    visible: studio.library.length > libraryGrid.columns
+                    Layout.preferredWidth: 104
+                    text: studio.more ? "Show less" : "View all"
+                    onClicked: studio.toggleGallery()
+                }
             }
             Panel {
-                visible: !studio.wallpaper && !studio.galleryItems.length
+                visible: !studio.library.length
                 Layout.fillWidth: true
                 Layout.preferredHeight: 76
-                Label { anchors.centerIn: parent; color: StudioStyle.dim; text: "Saved drafts and completed agent results will appear here." }
+                Label {
+                    anchors.centerIn: parent
+                    color: StudioStyle.dim
+                    text: studio.wallpaper && studio.libraryFilter !== 2 ? "Import a wallpaper or make one with your agent."
+                        : "Saved drafts and completed agent results will appear here."
+                }
             }
             GridLayout {
+                id: libraryGrid
                 Layout.fillWidth: true
-                columns: 4
-                visible: studio.galleryItems.length > 0
+                columns: scroll.availableWidth >= 950 ? 5 : scroll.availableWidth >= 740 ? 4 : 3
+                columnSpacing: 10
+                rowSpacing: 10
                 Repeater {
-                    model: studio.galleryItems
+                    model: studio.more ? studio.library : studio.library.slice(0, libraryGrid.columns)
                     WorkshopCard {
                         required property var modelData
-                        Layout.preferredWidth: (scroll.availableWidth - 36) / 4
-                        Layout.preferredHeight: 144
-                        processing: modelData.processing === true
-                        removable: !processing
-                        onDeleteRequested: studio.confirmDelete(modelData, text)
+                        required property int index
+                        readonly property int themeIndex: studio.wallpaper ? studio.wallpaperTiles.findIndex(tile => tile.wallpaper === modelData.wallpaper && tile.id === modelData.id) : -1
+                        readonly property bool applied: studio.wallpaper && !!studio.current.wallpaper &&
+                            [modelData.wallpaper, modelData.published].includes(studio.current.wallpaper)
+                        readonly property string title: studio.draftName(modelData)
+                        objectName: themeIndex >= 0 ? "theme-wallpaper-" + themeIndex : "creation-" + index
+                        Layout.preferredWidth: Math.floor((scroll.availableWidth - 12 - 10 * (libraryGrid.columns - 1)) / libraryGrid.columns)
+                        Layout.preferredHeight: 142
+                        processing: !!modelData.processing
+                        removable: !processing && (themeIndex < 0 || studio.backgrounds.length > 1)
+                        onDeleteRequested: studio.confirmDelete(modelData, title)
                         kind: studio.kind
                         draft: studio.draft
                         asset: modelData
-                        text: studio.draftName(modelData)
-                        selected: !processing && studio.selected.id === modelData.id
-                        enabled: !studio.busy
-                        onClicked: studio.choose(modelData)
+                        text: (applied ? "✓  " : studio.wallpaper && themeIndex < 0 && !processing ? "Draft  ·  " : "") + title
+                        selected: !processing && (modelData.id ? studio.selected.id === modelData.id : studio.selected.wallpaper === modelData.wallpaper)
+                        enabled: !studio.busy && !processing
+                        onHoveredChanged: {
+                            if (hovered && enabled) {
+                                hoverReturn.stop()
+                                studio.hoveredAsset = modelData
+                            } else if (studio.hoveredAsset && studio.hoveredAsset.id === modelData.id
+                                       && studio.hoveredAsset.wallpaper === modelData.wallpaper) hoverReturn.restart()
+                        }
+                        onClicked: studio.choose(applied && modelData.native ? {} : modelData)
                     }
                 }
             }
         }
     }
     RowLayout {
-        visible: studio.section >= 0
+        Chip {
+            text: "Actions…"
+            onClicked: actions.popup()
+            Menu {
+                id: actions
+                MenuItem {
+                    text: "Rename…"
+                    enabled: !!studio.selected.id && !studio.busy
+                    onTriggered: studio.run({op:"rename", id:studio.selected.id})
+                }
+                MenuItem {
+                    text: "Restore last backup…"
+                    enabled: studio.inventory.canRestore === true && !studio.busy && !studio.locked
+                    onTriggered: restoreDialog.open()
+                }
+            }
+        }
+        RestoreOriginals { objectName: "restore-originals"; visible: studio.wallpaper && studio.editedWallpapers }
         Label {
             Layout.fillWidth: true
             color: StudioStyle.dim
             textFormat: Text.PlainText
-            text: studio.selected.native ? studio.selected.name : studio.wallpaper && !studio.selected.id ? "Select a wallpaper to preview it" : studio.selected.id ? "Selected  ·  " + studio.draftName(studio.selected) : "Select a saved creation to apply"
+            Layout.minimumWidth: 0
+            text: studio.selected.native ? studio.selected.name : studio.wallpaper && !studio.selected.id ? "Current wallpaper" : studio.selected.id ? "Selected  ·  " + studio.draftName(studio.selected) : "Select a saved creation to apply"
             elide: Text.ElideRight
         }
         Chip {
@@ -873,15 +847,10 @@ ColumnLayout {
             onClicked: studio.run({op:"import", url:studio.current.still})
         }
         Chip { visible: !studio.selected.native && !!studio.selected.still && (studio.wallpaper || studio.setView); text: "Use still"; chosen: studio.useStill; onClicked: studio.useStill = !studio.useStill }
-        Chip {
-            text: "Rename…"
-            visible: !!studio.selected.id
-            enabled: !studio.busy
-            onClicked: studio.run({op:"rename", id:studio.selected.id})
-        }
-        Chip { text: "Restore"; enabled: studio.inventory.canRestore === true && !studio.busy && !studio.locked; onClicked: restoreDialog.open() }
+        Chip { text: "Current"; visible: studio.wallpaper; enabled: studio.canApply && !studio.busy; onClicked: studio.choose({}) }
         Chip {
             objectName: "workshop-apply"
+            Layout.preferredWidth: 110
             text: studio.setView && studio.choices.length === 4 ? "Apply set" : "Apply"
             primary: true
             enabled: studio.canApply && !!studio.choices.length && !studio.busy && !studio.locked
@@ -892,12 +861,17 @@ ColumnLayout {
     }
     RowLayout {
         Layout.fillWidth: true
-        visible: studio.busy || !!studio.notice || !!studio.inventory.warning || !!studio.prompt
+        Layout.minimumHeight: StudioStyle.controlHeight
+        Layout.maximumHeight: StudioStyle.controlHeight
         Label {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            maximumLineCount: 3
+            Layout.minimumWidth: 0
+            Layout.preferredWidth: 0
+            maximumLineCount: 1
+            ToolTip.visible: truncated && noticeHover.hovered
+            ToolTip.text: text
+            HoverHandler { id: noticeHover }
             elide: Text.ElideRight
             color: StudioStyle.dim
             text: studio.recoloring ? (studio.preview.intro ? "Recoloring wallpaper and startup intro…" : "Recoloring wallpaper…") : studio.busy ? "Working…" : studio.notice || studio.inventory.warning || ""

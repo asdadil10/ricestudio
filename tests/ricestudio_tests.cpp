@@ -942,9 +942,62 @@ fi
         auto *flush = item(window->contentItem(), "preset-Flush");
         auto *specimen = item(window->contentItem(), "window-specimen");
         QVERIFY(specimen);
+        if (!existing && !explicitOff) {
+            auto *review = item(window->contentItem(), "review-preview");
+            auto *reset = item(window->contentItem(), "reset-tab");
+            QVERIFY(review && reset);
+            window->setProperty("notice", "");
+            QTest::qWait(60);
+            const auto previewPosition = specimen->mapToScene({});
+            const auto presetPosition = flush->mapToScene({});
+            const auto resetPosition = reset->mapToScene({});
+            window->setProperty("notice", QString(400, 'A'));
+            QTRY_VERIFY(review->isVisible());
+            QTest::qWait(60);
+            QCOMPARE(specimen->mapToScene({}), previewPosition);
+            QCOMPARE(flush->mapToScene({}), presetPosition);
+            QCOMPARE(reset->mapToScene({}), resetPosition);
+            QVERIFY(review->mapToScene({}).y() > presetPosition.y());
+            window->setProperty("notice", "");
+            QTest::qWait(60);
+            QCOMPARE(flush->mapToScene({}), presetPosition);
+
+            const auto hover = [window](QQuickItem *tile) {
+                QTest::mouseMove(window, tile->mapToScene(tile->boundingRect().center()).toPoint());
+            };
+            const auto preview = [window] { return window->property("previewTile").value<QQuickItem *>(); };
+            auto *soft = item(window->contentItem(), "preset-Soft");
+            QVERIFY(soft);
+            // The previous window may have closed with the cursor already over Flush.
+            QTest::mouseMove(window, QPoint(12, 12));
+            hover(flush);
+            QTRY_COMPARE(preview(), flush);
+            QTest::mouseMove(window, QPoint(12, 12));
+            QTest::qWait(40);
+            QCOMPARE(preview(), flush);
+            hover(soft);
+            QTRY_COMPARE(preview(), soft);
+            QTest::qWait(200);
+            QCOMPARE(preview(), soft);
+            QTest::mouseMove(window, QPoint(12, 12));
+            QTRY_VERIFY(!preview());
+            QVERIFY(!window->property("dirty").toBool());
+        }
         const auto outer = [](QObject *object, const char *name) {
             return object->property(name).value<QJSValue>().toVariant().toMap().value("outer", -1).toInt();
         };
+        const auto headerBounds = [window] {
+            QList<QRectF> bounds;
+            for (auto key : {"change-summary", "discard-all", "apply-all"}) {
+                auto *button = item(window->contentItem(), key);
+                if (button)
+                    bounds << button->mapRectToScene(button->boundingRect());
+            }
+            return bounds;
+        };
+        QTest::qWait(60);
+        const auto savedHeader = headerBounds();
+        QCOMPARE(savedHeader.size(), 3);
         const int baseline = existing ? 12 : 7;
         QCOMPARE(outer(specimen, "values"), baseline);
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
@@ -953,6 +1006,7 @@ fi
         QTest::qWait(250); // Allow the 105 ms geometry debounce to fire.
         QCOMPARE(outer(specimen, "values"), 0);
         QVERIFY(window->property("dirty").toBool());
+        QCOMPARE(headerBounds(), savedHeader);
         const auto checkFile = [&](const QString &path, const QByteArray &original) {
             QFile file(path);
             if (existing) {
@@ -1144,6 +1198,8 @@ fi
             QVERIFY(write(lua, external));
             auto *retry = item(window->contentItem(), "apply-all");
             QVERIFY(retry && retry->isEnabled());
+            QTest::qWait(60);
+            QCOMPARE(headerBounds(), savedHeader);
             click(retry);
             QTRY_COMPARE(lines(calls), 2);
             QTRY_COMPARE(backend.property("desktopStatus").toMap().value("Hyprland").toString(),
@@ -1380,6 +1436,7 @@ echo $$ >current/theme.generation
         QCOMPARE(window->property("page").toInt(),7);
         const auto workshop = window->findChild<QObject *>("workshop");
         QVERIFY(workshop);
+        QCOMPARE(workshop->property("section").toInt(), 0);
         QTRY_VERIFY(!workshop->property("busy").toBool());
         QVERIFY(!window->property("supportsVariations").toBool());
         QImage sampleWallpaper(64, 36, QImage::Format_RGB32);
@@ -1395,11 +1452,25 @@ echo $$ >current/theme.generation
             QCOMPARE(workshop->property("section").toInt(), i);
             if (i == 0) {
                 QTRY_VERIFY(item(window->contentItem(), "theme-wallpaper-0"));
+                auto *draftFilter = item(window->contentItem(), "library-filter-2");
+                QVERIFY(draftFilter && QMetaObject::invokeMethod(draftFilter, "click"));
+                QCOMPARE(workshop->property("library").toList().size(), 0);
+                auto *allFilter = item(window->contentItem(), "library-filter-0");
+                QVERIFY(allFilter && QMetaObject::invokeMethod(allFilter, "click"));
                 QTRY_VERIFY(item(window->contentItem(), "delete-theme-wallpaper-0"));
                 QVERIFY(!item(window->contentItem(), "delete-theme-wallpaper-0")->isVisible());
                 QVERIFY(sampleWallpaper.save(workshopState + "/theme/backgrounds/second.png"));
                 QTRY_COMPARE(workshop->property("backgrounds").toList().size(), 2);
                 QTRY_VERIFY(!workshop->property("busy").toBool());
+                auto *tile = item(window->contentItem(), "theme-wallpaper-1");
+                QVERIFY(tile);
+                QTest::qWait(80);
+                QTest::mouseMove(window, tile->mapToScene(tile->boundingRect().center()).toPoint());
+                QTRY_VERIFY(!workshop->property("hoveredAsset").toMap().isEmpty());
+                QVERIFY(workshop->property("selected").toMap().isEmpty());
+                QTest::mouseMove(window, QPoint(3, 3));
+                QVERIFY(!workshop->property("hoveredAsset").toMap().isEmpty());
+                QTRY_VERIFY(workshop->property("hoveredAsset").toMap().isEmpty());
                 auto *trash = item(window->contentItem(), "delete-theme-wallpaper-0");
                 QVERIFY(trash && trash->isVisible() && QMetaObject::invokeMethod(trash, "click"));
                 auto *removeWallpaper = window->findChild<QObject *>("delete-workshop-dialog");
@@ -1484,7 +1555,8 @@ echo $$ >current/theme.generation
                 QCOMPARE(lines(dir.filePath(".config/omarchy/branding/screensaver.txt")), 2);
             }
             QTest::keyClick(window, Qt::Key_Escape);
-            QCOMPARE(workshop->property("section").toInt(), -1);
+            QCOMPARE(workshop->property("section").toInt(), i);
+            QVERIFY(!workshop->property("more").toBool());
         }
         QCOMPARE(cfg(), previousDraft);
         QTest::keyClick(window,Qt::Key_Up,Qt::ControlModifier);
@@ -1493,6 +1565,17 @@ echo $$ >current/theme.generation
         QTRY_VERIFY(!workshop->property("busy").toBool());
         QTest::keyClick(window,Qt::Key_Down,Qt::ControlModifier);
         QCOMPARE(window->property("page").toInt(),0);
+        QCOMPARE(workshop->property("section").toInt(), 4);
+        QCOMPARE(backend.read("preferences").value("workshopTool").toString(), QString("matching-set"));
+        {
+            QQmlComponent main(&engine, QUrl("qrc:/Main.qml"));
+            QScopedPointer<QObject> reopened(main.create());
+            QVERIFY2(reopened, qPrintable(main.errorString()));
+            auto *restored = reopened->findChild<QObject *>("workshop");
+            QVERIFY(restored);
+            QCOMPARE(restored->property("section").toInt(), 4);
+        }
+        window->requestActivate();
         auto click = [&](const QString &id) {
             auto *control = item(window->contentItem(),id);
             QVERIFY2(control,qPrintable(id));
