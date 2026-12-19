@@ -28,7 +28,7 @@ ColumnLayout {
     readonly property bool wallpaper: section === 0
     property var inventory: ({current:{}, items:[], fonts:[]})
     readonly property var current: inventory.current
-    readonly property bool canApply: !!selected.id || (!!selected.native && selected.wallpaper !== current.wallpaper)
+    readonly property bool canApply: changeCurrent || !!selected.id || (!!selected.native && selected.wallpaper !== current.wallpaper)
     readonly property var backgrounds: inventory.backgrounds || []
     readonly property bool editedWallpapers: inventory.removedOriginals > 0
     readonly property var wallpaperTiles: !wallpaper ? [] : backgrounds.map(bg =>
@@ -63,7 +63,24 @@ ColumnLayout {
     property bool applying: false
     property string notice
     property string prompt
-    property bool useStill: false
+    readonly property var playbackSource: selected.wallpaper ? selected : current
+    readonly property bool sourceVideo: /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(playbackSource.wallpaper || "")
+    readonly property string defaultPlayback: sourceVideo ? "loop" : playbackSource.intro ? "once" : "still"
+    property string playbackOverride: ""
+    readonly property string playbackMode: playbackOverride || defaultPlayback
+    readonly property bool changeCurrent: wallpaper && !selected.wallpaper && playbackMode !== defaultPlayback
+    function setPlayback(mode) {
+        if (sourceVideo && mode !== "loop" && !playbackSource.still) {
+            run({op:"poster", url:playbackSource.wallpaper, mode:mode})
+            return
+        }
+        playbackOverride = mode === defaultPlayback ? "" : mode
+        if (wallpaper && !comparing)
+            Qt.callLater(() => {
+                if (studio.playbackMode === "once") draftPreview.playIntro = true
+                else if (studio.playbackMode === "loop") draftPreview.playback?.play()
+            })
+    }
     property string candidate
     property string baseFont
     readonly property var recent: inventory.items.filter(item => {
@@ -78,7 +95,13 @@ ColumnLayout {
         if (selected.wallpaper && !selected.intro) delete item.intro
         if (art) item[kind] = editor.text
         if (section === 3) item.font = candidate || current.font
-        if (useStill && item.still) item.wallpaper = item.still
+        if ((wallpaper || setView) && playbackOverride) {
+            const clip = sourceVideo ? playbackSource.wallpaper : playbackSource.intro
+            item.wallpaper = playbackMode === "loop" ? clip : sourceVideo ? playbackSource.still : playbackSource.wallpaper
+            if (playbackMode === "once") item.intro = clip
+            else delete item.intro
+            if (playbackMode === "loop" && !sourceVideo) item.still = playbackSource.wallpaper
+        }
         return item
     }
     property string processingName
@@ -183,7 +206,7 @@ ColumnLayout {
     function choose(item) {
         clearHover()
         selected = item
-        useStill = false
+        playbackOverride = ""
         choices = setView ? cards.slice(0,4).map(c => c[0]) : [kind]
         if (art) {
             editor.load(item[kind] || current[kind] || "")
@@ -244,6 +267,12 @@ ColumnLayout {
             const changedTheme = studio.inventory.themeSlug !== response.themeSlug
             const old = studio.current
             studio.inventory = response
+            if (response.poster && studio.selected.wallpaper === response.posterSource) {
+                studio.selected = Object.assign({}, studio.selected, {still:response.poster})
+                studio.setPlayback(response.posterMode)
+            }
+            if (!studio.selected.wallpaper && old.wallpaper !== studio.current.wallpaper)
+                studio.playbackOverride = ""
             if (changedTheme) {
                 studio.libraryFilter = 0
                 studio.more = false
@@ -620,8 +649,8 @@ ColumnLayout {
                                 text: "Recolor to palette"
                                 ToolTip.visible: hovered
                                 ToolTip.text: studio.preview.intro ? "Add the recolored wallpaper and its startup intro to the current theme" : "Add the recolored wallpaper to the current theme"
-                                enabled: !!studio.preview.wallpaper && !studio.busy && !/\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(studio.preview.wallpaper)
-                                onClicked: studio.run({op:"recolor",url:studio.preview.wallpaper,dark:studio.draft["bar.background"],light:studio.draft.accent})
+                                enabled: !!studio.preview.wallpaper && !studio.busy
+                                onClicked: studio.run({op:"recolor",url:studio.preview.wallpaper,playback:studio.playbackMode,intro:studio.preview.intro || "",dark:studio.draft["bar.background"],light:studio.draft.accent})
                             }
                             Item { visible: !studio.inspector; Layout.fillWidth: true }
                             Chip { Layout.fillWidth: studio.inspector; text: "Import…"; enabled: !studio.busy; onClicked: picker.open() }
@@ -667,7 +696,7 @@ ColumnLayout {
                                             if (key === "wallpaper") {
                                                 changes.still = source.still
                                                 changes.intro = source.intro
-                                                studio.useStill = false
+                                                studio.playbackOverride = ""
                                             }
                                             studio.selected = Object.assign({}, studio.selected, changes)
                                         }
@@ -847,17 +876,34 @@ ColumnLayout {
             enabled: !studio.busy
             onClicked: studio.run({op:"import", url:studio.current.still})
         }
-        Chip { visible: !studio.selected.native && !!studio.selected.still && (studio.wallpaper || studio.setView); text: "Use still"; chosen: studio.useStill; onClicked: studio.useStill = !studio.useStill }
+        StudioComboBox {
+            visible: (studio.wallpaper || (studio.setView && !!studio.selected.id)) && studio.defaultPlayback !== "still"
+            enabled: !studio.busy
+            Accessible.name: "Wallpaper playback"
+            Layout.preferredWidth: 178
+            model: ["Still image", "Play once", "Loop continuously"]
+            currentIndex: ["still", "once", "loop"].indexOf(studio.playbackMode)
+            onActivated: index => studio.setPlayback(["still", "once", "loop"][index])
+        }
         Chip { text: "Current"; visible: studio.wallpaper; enabled: studio.canApply && !studio.busy; onClicked: studio.choose({}) }
         Chip {
             objectName: "workshop-apply"
             Layout.preferredWidth: 110
             text: studio.setView && studio.choices.length === 4 ? "Apply set" : "Apply"
             primary: true
-            enabled: studio.canApply && !!studio.choices.length && !studio.busy && !studio.locked
-            onClicked: studio.run(studio.selected.native
-                ? {op:"apply", native:studio.selected.wallpaper, revision:studio.selected.revision, kinds:["wallpaper"]}
-                : {op:"apply", id:studio.selected.id, kinds:studio.choices, static:studio.useStill})
+            enabled: studio.canApply && (studio.changeCurrent || !!studio.choices.length) && !studio.busy && !studio.locked
+            onClicked: {
+                const args = {op:"apply", kinds:studio.choices, playback:studio.playbackOverride}
+                if (studio.changeCurrent) {
+                    args.currentWallpaper = studio.current.wallpaper
+                    args.revision = studio.current.revision
+                    args.kinds = ["wallpaper"]
+                } else if (studio.selected.native) {
+                    args.native = studio.selected.wallpaper
+                    args.revision = studio.selected.revision
+                } else args.id = studio.selected.id
+                studio.run(args)
+            }
         }
     }
     RowLayout {

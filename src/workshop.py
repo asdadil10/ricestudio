@@ -235,8 +235,8 @@ def intro_for(source):
     return None
 
 
-def recolor_intro(source, output, dark, light):
-    check(shutil.which("ffmpeg"), "This wallpaper has an intro. Install FFmpeg to recolor both.")
+def recolor_video(source, output, dark, light):
+    check(shutil.which("ffmpeg"), "Install FFmpeg to recolor video.")
     # PIL's convert("L") uses BT.601 RGB weights. Apply the same grayscale
     # conversion and endpoint interpolation to every frame, preserving timestamps.
     low, high = ImageColor.getrgb(dark), ImageColor.getrgb(light)
@@ -245,14 +245,14 @@ def recolor_intro(source, output, dark, light):
     filters = ("format=gbrp,colorchannelmixer=" +
                ":".join(["0.299:0.587:0.114:0"] * 3) +
                ",lutrgb=" + channels +
-               ",scale=out_color_matrix=bt709:out_range=tv,format=yuv420p")
+               ",pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p")
     run("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
         "-f", VIDEO[source.suffix.lower()], "-i", str(source), "-map", "0:v:0",
         "-map", "0:a?", "-vf", filters, "-fps_mode", "passthrough",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-threads", "6",
         "-colorspace", "bt709", "-color_range", "tv", "-c:a", "aac",
         "-movflags", "+faststart", str(output), timeout=600)
-    check(output.is_file() and output.stat().st_size, "Could not render the startup intro")
+    check(output.is_file() and output.stat().st_size, "Could not render the video")
 
 
 def install_asset(source, target):
@@ -277,7 +277,8 @@ def theme_target(folder, slug, metadata):
     check(not directory.is_symlink(), "Unsafe theme background directory")
     label = metadata.get("label", "wallpaper")
     check(re.fullmatch("[a-z0-9-]{1,60}", label), "Invalid wallpaper label")
-    return directory / f"{label}-palette-{folder.name[:8]}.png"
+    suffix = ".mp4" if metadata.get("wallpaper", "").endswith(".mp4") else ".png"
+    return directory / f"{label}-palette-{folder.name[:8]}{suffix}"
 
 
 def exclusions_path(slug):
@@ -430,9 +431,9 @@ def restore_originals(slug):
 
 def unpublish_recolor(folder, metadata):
     target = theme_target(folder, metadata["theme"], metadata)
-    still = folder / "wallpaper.png"
-    pairs = [(target, still), (target.parent / "intros" / (target.stem + ".mp4"),
-                              folder / "intros/wallpaper.mp4")]
+    pairs = [(target, folder / ("wallpaper" + target.suffix))]
+    if target.suffix == ".png":
+        pairs.append((target.parent / "intros" / (target.stem + ".mp4"), folder / "intros/wallpaper.mp4"))
     # Check the complete pair before removing either file. Never follow a
     # replacement symlink or remove a file edited outside Workshop.
     owned = []
@@ -461,7 +462,7 @@ def unpublish_recolor(folder, metadata):
 
 def publish_recolor(folder, slug):
     target = theme_target(folder, slug, json.loads((folder / "assets.json").read_text()))
-    return publish_asset(folder / "wallpaper.png", target, [])
+    return publish_asset(folder / ("wallpaper" + target.suffix), target, [])
 
 
 def draft_target(slug, ident, source):
@@ -755,14 +756,24 @@ def create(project, args):
             info["theme"] = active_theme()
             label = re.sub("[^a-z0-9]+", "-", (args.get("name") or source.stem).lower()).strip("-")
             info["label"] = label[:60] or "wallpaper"
-            clip = intro_for(source)
-            if clip:
-                output = project / "intro.mp4"
-                recolor_intro(clip, output, args["dark"], args["light"])
-                info["intro"] = output
-            with Image.open(source) as original:
-                image = ImageOps.exif_transpose(original).convert("L")
-            ImageOps.colorize(image, args["dark"], args["light"]).save(project / name)
+            if source.suffix.lower() in VIDEO:
+                check(source.stat().st_size <= 256 << 20, "Wallpaper exceeds 256 MiB")
+                name = "design.mp4"
+                recolor_video(source, project / name, args["dark"], args["light"])
+            else:
+                clip = intro_for(source)
+                if args.get("playback") == "still":
+                    clip = None
+                elif args.get("playback") == "once" and args.get("intro"):
+                    clip = local(args["intro"])
+                    check(clip.suffix.lower() in VIDEO and clip.stat().st_size <= 256 << 20, "Invalid startup video")
+                if clip:
+                    output = project / "intro.mp4"
+                    recolor_video(clip, output, args["dark"], args["light"])
+                    info["intro"] = output
+                with Image.open(source) as original:
+                    image = ImageOps.exif_transpose(original).convert("L")
+                ImageOps.colorize(image, args["dark"], args["light"]).save(project / name)
         assets["wallpaper"] = name
     else:
         if args.get("collection"):
@@ -859,9 +870,39 @@ def restore(folder):
     check(not failures, "Partial restoration: " + " / ".join(failures))
 
 
+def playback_variant(source, mode, created):
+    """Publish a separate wallpaper so Omarchy can infer playback from its files."""
+    video = source.suffix.lower() in VIDEO
+    clip = source if video else intro_for(source)
+    default = "loop" if video else "once" if clip else "still"
+    if not mode or mode == default:
+        return source
+    check(clip and mode in ("loop", "once", "still"), "Playback option unavailable")
+    slug = active_theme()
+    directory = wallpaper_dirs(slug)[1] if slug else ROOT / "playback"
+    key = hashlib.sha256(str((source, source.stat().st_mtime_ns, clip, clip.stat().st_mtime_ns)).encode()).hexdigest()[:16]
+    stem = f"studio-{mode}-{key}"
+    if mode == "loop":
+        return publish_asset(clip, directory / (stem + clip.suffix), created)
+    with tempfile.TemporaryDirectory() as tmp:
+        frame = Path(tmp) / ("frame.png" if video else "frame" + source.suffix)
+        if video:
+            media(source, frame)
+        else:
+            shutil.copyfile(source, frame)
+        if mode == "once":
+            (frame.parent / "intros").mkdir()
+            shutil.copyfile(clip, frame.parent / "intros" / ("frame" + clip.suffix))
+        return publish_asset(frame, directory / (stem + frame.suffix), created)
+
+
 def apply(args, fonts):
     kinds = set(args["kinds"])
-    if args.get("native"):
+    if args.get("currentWallpaper"):
+        item = current()
+        check(kinds == {"wallpaper"} and item.get("wallpaper") == args["currentWallpaper"]
+              and item.get("revision") == args.get("revision"), "The current wallpaper changed. Refresh Workshop.")
+    elif args.get("native"):
         item = next((i for i in theme_wallpapers(active_theme()) if i["wallpaper"] == args["native"]), None)
         check(kinds == {"wallpaper"} and item and item["revision"] == args.get("revision"),
               "The theme wallpaper changed. Refresh Workshop.")
@@ -891,7 +932,9 @@ def apply(args, fonts):
             run("omarchy", "font", "set", item["font"])
         if "wallpaper" in kinds:
             slug = active_theme()
-            if slug and not args.get("native") and item.get("theme") != slug:
+            original = path
+            path = playback_variant(original, args.get("playback"), created)
+            if path == original and slug and args.get("id") and item.get("theme") != slug:
                 path = publish_asset(path, draft_target(slug, args["id"], path), created)
             run("omarchy", "theme", "bg", "set", str(path))
         write(backup / "applied.json", fingerprints(kinds))
@@ -917,7 +960,12 @@ def main(args, skills):
     fonts = query("font", "list").splitlines()
     result = {}
     last = ROOT / "last.json"
-    if op == "deleteWallpaper":
+    if op == "poster":
+        source = local(args["url"])
+        result.update(posterSource=args["url"], posterMode=args["mode"])
+        result["poster"] = wallpaper_info(source, extract=True).get("still")
+        check(result["poster"], "Could not extract the first frame. Check FFmpeg.")
+    elif op == "deleteWallpaper":
         result.update(archived=archive_wallpaper(args), message="Wallpaper removed from the theme.")
     elif op == "restoreOriginals":
         count = restore_originals(args["slug"])
@@ -951,7 +999,7 @@ def main(args, skills):
         metadata = json.loads(source.read_text())
         source.rename(target)
         try:
-            if metadata.get("theme") and metadata.get("wallpaper") == "wallpaper.png":
+            if metadata.get("theme") and metadata.get("wallpaper") in ("wallpaper.png", "wallpaper.mp4"):
                 if op == "delete":
                     unpublish_recolor(folder, metadata)
                 else:
